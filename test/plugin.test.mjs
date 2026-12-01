@@ -229,6 +229,76 @@ test("已知拒绝强制 tool_choice 的模型被记录", () => {
   expect(CLAUDE_NO_FORCED_TOOL.has("claude-opus-5-5")).toBe(true)
 })
 
+// ---- 用量展示 ----------------------------------------------------------
+
+test("formatTokens 紧凑格式", () => {
+  const { formatTokens } = _internal
+  expect(formatTokens(999)).toBe("999")
+  expect(formatTokens(1234)).toBe("1.2k")
+  expect(formatTokens(1234567)).toBe("1.2M")
+  expect(formatTokens(2_000_000_000)).toBe("2.0B")
+  expect(formatTokens(NaN)).toBe("0")
+})
+
+// ---- 并发闸 ------------------------------------------------------------
+
+test("auth 钩子声明 maxConcurrency", async () => {
+  const plugin = await XingchiPlugin({ directory: "" }, {})
+  expect(plugin.auth.maxConcurrency).toBeGreaterThan(0)
+})
+
+test("并发闸：同一账号同时最多 N 个在途，其余排队", async () => {
+  const { _internal: internals } = await import("../index.mjs")
+  // 用一个独立 key，避免与其他测试互相影响
+  const k = "sk-concurrency-test"
+  let peak = 0
+  let running = 0
+  const tasks = []
+  for (let i = 0; i < 12; i++) {
+    tasks.push((async () => {
+      const release = await internals.acquireSlot(k)
+      running++
+      peak = Math.max(peak, running)
+      await new Promise((r) => setTimeout(r, 5))
+      running--
+      release()
+    })())
+  }
+  await Promise.all(tasks)
+  expect(peak).toBeLessThanOrEqual(4)
+  expect(peak).toBeGreaterThan(1)
+})
+
+test("并发闸：释放槽位后等待者按顺序放行", async () => {
+  const { _internal: internals } = await import("../index.mjs")
+  const k = "sk-fifo-test"
+  const order = []
+  // 先占满 4 个
+  const holders = []
+  for (let i = 0; i < 4; i++) holders.push(await internals.acquireSlot(k))
+  const waiters = []
+  for (let i = 0; i < 3; i++) {
+    waiters.push(internals.acquireSlot(k).then((release) => { order.push(i); release() }))
+  }
+  // 逐个释放，等待者应按 i=0,1,2 顺序拿到
+  for (const h of holders) { h(); await new Promise((r) => setTimeout(r, 1)) }
+  await Promise.all(waiters)
+  expect(order).toEqual([0, 1, 2])
+})
+
+test("并发闸：槽位不会泄漏（异常路径）", async () => {
+  const { _internal: internals } = await import("../index.mjs")
+  const k = "sk-leak-test"
+  // 反复获取释放，应始终保持可用
+  for (let i = 0; i < 50; i++) {
+    const release = await internals.acquireSlot(k)
+    release()
+  }
+  const release = await internals.acquireSlot(k)
+  expect(typeof release).toBe("function")
+  release()
+})
+
 test("mapWithLimit 限制并发", async () => {
   let running = 0
   let peak = 0

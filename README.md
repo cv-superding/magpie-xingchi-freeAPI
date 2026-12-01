@@ -595,6 +595,19 @@ xhigh / max（magpie 还会自己加一个 ultra，它发出去时按 max 处理
 - 上游的 `/v1/chat/completions` 已停用（`chat_completions_disabled`），
   只能用 Responses API。
 
+## 并发控制
+
+星驰按账号池分配上游，同时发太多请求会撞上 `502 All available accounts exhausted`。
+插件从两层控制并发：
+
+1. **声明 `maxConcurrency`**（默认 4）：magpie 的请求队列按这个数为每个账号留出空位。
+2. **进程内排队闸**：同一账号（key）同时在途的请求最多 4 个，其余按到达顺序排队，
+   等前一个响应体读完或取消才放行。这一层覆盖 magpie 队列看不到的情况——多个 magpie
+   进程、旧版本宿主。
+
+流式响应会一直占用槽位到流结束，避免长连接把名额提前让出。用户可在 magpie 的账号上
+覆盖这个并发数。
+
 ## 用量与账号卡片
 
 网关的 `/v1/usage` 现在返回（老版本是 `quota` 对象，两种都认）：
@@ -610,6 +623,7 @@ xhigh / max（magpie 还会自己加一个 ultra，它发出去时按 max 处理
 | --- | --- |
 | **额度 X / Y USD · 剩余 Z%** | 累计消费 / 累计获得（余额 + 累计消费），带进度条 |
 | **今日消费 X USD · N 次请求 · N tokens** | 网关的 `usage.today` |
+| **模型 · claude-opus-4-8  X USD · N 次 · N tokens** | 网关的 `model_stats`，按消费排序取前 5 个模型 |
 | **每日签到 今日已签到 · 累计 N 次 ↻ 明天 00:00** | 面板的 `/user/checkin` |
 | **余额 X USD** | 顶层的 `balance`，magpie 据此画「余额走势」曲线 |
 

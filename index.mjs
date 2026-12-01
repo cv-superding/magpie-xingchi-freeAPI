@@ -101,6 +101,101 @@ const CLAUDE_GATE = /You are Claude Code/
 // Claude 上游抖动（502/503）时的有界重试次数。
 const CLAUDE_RETRY_LIMIT = 4
 
+// 默认并发上限：星驰按账号池分配上游，同时发太多请求会撞上
+// "All available accounts exhausted" / 502。声明给 magpie 的队列，
+// 并在这里再做一个进程内的排队闸，双保险（magpie 的队列看不到
+// 两个 magpie 进程或旧版本宿主的情况）。
+const DEFAULT_CONCURRENCY = 4
+
+// 进程内并发闸：按账号（key）限流，超出的请求按到达顺序排队。
+// 上游 429/502 时不会让更多请求涌进去，等一个放行。
+const inflight = new Map() // key -> count
+const waiting = new Map() // key -> array of resolvers
+let activeLimit = DEFAULT_CONCURRENCY
+
+function slotKey(credential) {
+  return String(credential ?? "")
+}
+
+// 取一个槽位；满了就排队，返回一个释放函数。
+async function acquireSlot(key) {
+  const k = slotKey(key)
+  const used = inflight.get(k) ?? 0
+  if (used < activeLimit) {
+    inflight.set(k, used + 1)
+    return () => releaseSlot(k)
+  }
+  return new Promise((resolve) => {
+    const queue = waiting.get(k) ?? []
+    queue.push(() => {
+      inflight.set(k, (inflight.get(k) ?? 0) + 1)
+      resolve(() => releaseSlot(k))
+    })
+    waiting.set(k, queue)
+  })
+}
+
+// 把槽位挂到流式响应体的生命周期上：body 读完、出错或被取消时才释放。
+//
+// 非流式响应（JSON 错误、普通结果）立即释放槽位并原样返回同一个
+// Response 对象——调用方和测试都依赖对象同一性（`toBe`），包装会破坏它。
+// 只有 text/event-stream 才需要跟着流走，因为流可能持续很久。
+function holdSlotUntilDone(res, release) {
+  const stream = res.headers.get("content-type")?.includes("text/event-stream")
+  if (!stream || !res.body) {
+    release()
+    return res
+  }
+  const reader = res.body.getReader()
+  let done = false
+  const finish = () => {
+    if (done) return
+    done = true
+    release()
+  }
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        const chunk = await reader.read()
+        if (chunk.done) {
+          finish()
+          controller.close()
+        } else {
+          controller.enqueue(chunk.value)
+        }
+      } catch (error) {
+        finish()
+        controller.error(error)
+      }
+    },
+    async cancel(reason) {
+      finish()
+      await reader.cancel(reason).catch(() => {})
+    },
+  })
+  return new Response(body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  })
+}
+
+function releaseSlot(k) {
+  const used = inflight.get(k) ?? 0
+  if (used > 1) {
+    inflight.set(k, used - 1)
+  } else {
+    inflight.delete(k)
+  }
+  // 有等待者就立刻放行一个（它自己会占一个槽位）
+  const queue = waiting.get(k)
+  if (queue && queue.length) {
+    const next = queue.shift()
+    if (!queue.length) waiting.delete(k)
+    next()
+  }
+}
+
 // 已知拒绝强制 tool_choice 的模型（实测 claude-opus-5-5 返回
 // "does not support forced tool_choice; use auto or none"）。
 // 无法预先列全，运行时遇到该错误也会自动降级并记住。
@@ -345,6 +440,15 @@ async function resolveGroupId(panelBase, token, ua) {
 // （"GPT-6.1 Sol · 1x"）。标记会经 apiId 传到 loader，loader 据此换 key
 // 并把标记从请求体里去掉。
 const GROUP_MARK = /-g(\d+)$/
+
+// 把 token 数写成紧凑形式：1234 -> 1.2k，1234567 -> 1.2M。
+function formatTokens(n) {
+  if (!Number.isFinite(n)) return "0"
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`
+  return String(Math.round(n))
+}
 
 function rateLabel(rate) {
   const n = Number(rate)
@@ -1092,6 +1196,10 @@ export const _internal = {
   claudeFingerprintHeaders,
   CLAUDE_MARKER,
   CLAUDE_NO_FORCED_TOOL,
+  acquireSlot,
+  holdSlotUntilDone,
+  DEFAULT_CONCURRENCY,
+  formatTokens,
   pickUserAgent,
   resolveUserAgent,
   uaToken,
@@ -1144,6 +1252,9 @@ export const XingchiPlugin = async (input, options) => {
 
     auth: {
       provider: PROVIDER,
+      // magpie 的请求队列按这个数给每个账号留出空位，避免一次把上游打满。
+      // 星驰的账号池并发有限，超了就是 502；用户可以在账号上覆盖。
+      maxConcurrency: DEFAULT_CONCURRENCY,
       methods: [
         {
           // 点一下就能登录：起一个浏览器窗口让用户正常登录，
@@ -1346,6 +1457,31 @@ export const XingchiPlugin = async (input, options) => {
             windows.push({ name: "今日消费", display: bits.join(" · "), aside: true })
           }
 
+          // 4) 按模型用量：网关的 model_stats 是账号级、按模型汇总的消费与 token。
+          //    只显示消费最多的前几个，避免卡片过长；都是 aside，不参与路由。
+          const stats = Array.isArray(u?.model_stats) ? u.model_stats : []
+          const ranked = stats
+            .map((s) => ({
+              model: typeof s?.model === "string" ? s.model : "",
+              cost: Number(s?.actual_cost ?? s?.cost ?? 0) || 0,
+              tokens: Number(s?.total_tokens ?? 0) || 0,
+              requests: Number(s?.requests ?? 0) || 0,
+            }))
+            .filter((s) => s.model && (s.cost > 0 || s.tokens > 0))
+            .sort((a, b) => b.cost - a.cost || b.tokens - a.tokens)
+            .slice(0, 5)
+          for (const s of ranked) {
+            const bits = []
+            if (s.cost > 0) bits.push(`${s.cost.toFixed(2)} ${unit}`)
+            if (s.requests > 0) bits.push(`${s.requests} 次`)
+            if (s.tokens > 0) bits.push(`${formatTokens(s.tokens)} tokens`)
+            windows.push({
+              name: `模型 · ${s.model}`,
+              display: bits.join(" · ") || "—",
+              aside: true,
+            })
+          }
+
           windows.push(...await readPanelUsageWindows(input, auth, panelBase, ua))
 
           const out = { plan: u?.planName ?? u?.mode ?? null, windows }
@@ -1479,6 +1615,9 @@ export const XingchiPlugin = async (input, options) => {
           baseURL: baseUrl,
           apiKey: key,
           headers: { "User-Agent": pickUserAgent(null, userAgent) },
+          // 请求先过进程内并发闸：同一账号同时最多 activeLimit 个在途，
+          // 其余按到达顺序排队。返回的响应体读完或取消时才释放槽位，
+          // 这样流式请求不会提前让出并发名额。
           async fetch(input, init) {
             const headers = new Headers(init?.headers)
             headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
@@ -1549,6 +1688,12 @@ export const XingchiPlugin = async (input, options) => {
             let turnRetried = false
             let toolChoiceRetried = false
             let claudeRetries = 0
+            // 并发闸：按最终使用的凭据（分组 key）排队，等一个槽位再发。
+            // 在循环外获取一次，所有重试共用同一个槽位。
+            const slotCredential = headers.get("authorization").replace(/^Bearer\s+/i, "")
+            const release = await acquireSlot(slotCredential)
+            let slotHandedOff = false
+            try {
             for (;;) {
               const sentHistory = scope ? JSON.parse(serialized).input : undefined
               const sentModels = countResponsesModelTurns(sentHistory)
@@ -1635,7 +1780,15 @@ export const XingchiPlugin = async (input, options) => {
                   }
                 }
               }
-              return res
+              // 成功拿到最终响应：把槽位挂到响应体的生命周期上。
+              // 无 body 的响应（如 204）立即释放。
+              slotHandedOff = true
+              return holdSlotUntilDone(res, release)
+            }
+            } finally {
+              // 走到这里说明没有把槽位交出去（异常、或所有重试都失败退出）：
+              // 自己释放，避免槽位泄漏把后续请求永久卡住。
+              if (!slotHandedOff) release()
             }
           },
         }
