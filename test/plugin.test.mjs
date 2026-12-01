@@ -33,8 +33,8 @@ const {
   stripModelMark,
   listGroups,
   ensureGroupKeys,
+  collectGroupKeys,
   groupKeysOf,
-  pickGroupKey,
   UA_PRESETS,
   DEFAULT_UA,
 } = _internal
@@ -304,22 +304,15 @@ test("auth 钩子声明 maxConcurrency", async () => {
   expect(plugin.auth.maxConcurrency).toBeGreaterThan(0)
 })
 
-test("默认单把并发为 20（星驰按每把 key 限流，实测约 22 并发/key）", async () => {
+test("默认并发上限为 10（星驰面板「并发限制 10」，按账号算）", async () => {
   const { _internal: internals } = await import("../index.mjs")
-  expect(internals.DEFAULT_CONCURRENCY).toBe(20)
+  expect(internals.DEFAULT_CONCURRENCY).toBe(10)
 })
 
-test("options.maxConcurrency 可覆盖单把并发（声明值 = 单把 × 每组把数）", async () => {
+test("options.maxConcurrency 可覆盖并发上限", async () => {
   const plugin = await XingchiPlugin({ directory: "" }, { maxConcurrency: 3 })
-  // 默认每组 3 把：3 × 3 = 9
-  expect(plugin.auth.maxConcurrency).toBe(9)
+  expect(plugin.auth.maxConcurrency).toBe(3)
   // 恢复默认，避免影响其他测试
-  await XingchiPlugin({ directory: "" }, {})
-})
-
-test("options.keysPerGroup 可覆盖每组把数", async () => {
-  const plugin = await XingchiPlugin({ directory: "" }, { keysPerGroup: 5 })
-  expect(plugin.auth.maxConcurrency).toBe(20 * 5)
   await XingchiPlugin({ directory: "" }, {})
 })
 
@@ -1246,13 +1239,13 @@ test("分组清单读出倍率", async () => {
   }
 })
 
-test("每个分组配多把 key：现成的优先复用，不够再建", async () => {
+test("每个分组配一把 key：优先复用已有，缺了才建", async () => {
   const original = globalThis.fetch
   try {
     const created = []
     globalThis.fetch = async (url, init) => {
       const u = String(url)
-      if (u.endsWith("/groups/available")) {
+      if (u.includes("/groups/available")) {
         return new Response(
           JSON.stringify({
             code: 0,
@@ -1264,54 +1257,79 @@ test("每个分组配多把 key：现成的优先复用，不够再建", async (
           { status: 200 },
         )
       }
-      if (u.endsWith("/keys")) {
+      if (u.includes("/keys")) {
         if (init?.method === "POST") {
           const body = JSON.parse(String(init.body))
           created.push(body)
           return new Response(
-            JSON.stringify({ code: 0, data: { id: 99 + created.length, key: `sk-new-${body.group_id}-${created.length}`, group_id: body.group_id } }),
+            JSON.stringify({ code: 0, data: { id: 99 + created.length, key: `sk-new-${body.group_id}`, group_id: body.group_id } }),
             { status: 200 },
           )
         }
+        // 分页格式（listPanelKeys 要求 total/pages 一致）
         return new Response(
           JSON.stringify({ code: 0, data: { items: [
             { id: 1, name: "mine", status: "active", group_id: 3, key: "sk-old-3" },
-            { id: 2, name: "mine2", status: "active", group_id: 3, key: "sk-old-3b" },
-          ] } }),
+          ], page: 1, page_size: 100, total: 1, pages: 1 } }),
           { status: 200 },
         )
       }
       return new Response("{}", { status: 200 })
     }
-    const { groups, groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "tok", "omp/1")
+    const { groups, groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "tok", "omp/1", "sk-old-3")
     expect(groups.length).toBe(2)
-    // 分组 3 已有两把，复用 + 新建一把补到 3 把
-    expect(groupKeys["3"].length).toBe(3)
-    expect(groupKeys["3"][0]).toBe("sk-old-3")
-    expect(groupKeys["3"][1]).toBe("sk-old-3b")
-    // 分组 4 一把都没有，新建 3 把
-    expect(groupKeys["4"].length).toBe(3)
-    expect(created.length).toBe(4) // 分组3补1 + 分组4建3
-    expect(created.every((c) => c.group_id === 3 || c.group_id === 4)).toBe(true)
+    // 分组 3 已有 key，复用
+    expect(groupKeys["3"]).toBe("sk-old-3")
+    // 分组 4 一把都没有，建一把
+    expect(groupKeys["4"]).toBe("sk-new-4")
+    expect(created.length).toBe(1)
+    expect(created[0].group_id).toBe(4)
   } finally {
     globalThis.fetch = original
   }
 })
 
-test("groupKeysOf 兼容旧的单把字符串格式", () => {
-  const auth = { metadata: { groupKeys: { 3: "sk-one", 4: ["a", "b"] } } }
-  const out = groupKeysOf(auth)
-  expect(out["3"]).toEqual(["sk-one"])
-  expect(out["4"]).toEqual(["a", "b"])
+test("刷新模型（collectGroupKeys）只复用已有 key，不建新 key", async () => {
+  const original = globalThis.fetch
+  try {
+    const created = []
+    globalThis.fetch = async (url, init) => {
+      const u = String(url)
+      if (u.includes("/groups/available")) {
+        return new Response(
+          JSON.stringify({ code: 0, data: [
+            { id: 3, name: "A", rate_multiplier: 0.5 },
+            { id: 4, name: "B", rate_multiplier: 1 },
+          ] }),
+          { status: 200 },
+        )
+      }
+      if (u.includes("/keys")) {
+        if (init?.method === "POST") { created.push(JSON.parse(String(init.body))); return new Response("{}", { status: 200 }) }
+        return new Response(
+          JSON.stringify({ code: 0, data: { items: [
+            { id: 1, name: "mine", status: "active", group_id: 3, key: "sk-old-3" },
+          ], page: 1, page_size: 100, total: 1, pages: 1 } }),
+          { status: 200 },
+        )
+      }
+      return new Response("{}", { status: 200 })
+    }
+    const { groupKeys } = await collectGroupKeys("https://api.xingchiapi.com", "tok", "omp/1", "sk-old-3")
+    expect(groupKeys["3"]).toBe("sk-old-3")
+    // 分组 4 没 key，刷新时不建
+    expect(groupKeys["4"]).toBeUndefined()
+    expect(created.length).toBe(0)
+  } finally {
+    globalThis.fetch = original
+  }
 })
 
-test("pickGroupKey 轮询多把 key", () => {
-  const keys = ["k1", "k2", "k3"]
-  const seen = []
-  for (let i = 0; i < 6; i++) seen.push(pickGroupKey(keys))
-  expect(seen).toEqual(["k1", "k2", "k3", "k1", "k2", "k3"])
-  expect(pickGroupKey([])).toBe("")
-  expect(pickGroupKey(["only"])).toBe("only")
+test("groupKeysOf 兼容旧的数组格式（取第一把）", () => {
+  const auth = { metadata: { groupKeys: { 3: "sk-one", 4: ["a", "b"] } } }
+  const out = groupKeysOf(auth)
+  expect(out["3"]).toBe("sk-one")
+  expect(out["4"]).toBe("a")
 })
 
 test("模型清单合并全部分组，名字后面带倍率", async () => {
@@ -1319,7 +1337,7 @@ test("模型清单合并全部分组，名字后面带倍率", async () => {
   try {
     globalThis.fetch = async (url, init) => {
       const u = String(url)
-      if (u.endsWith("/groups/available")) {
+      if (u.includes("/groups/available")) {
         return new Response(
           JSON.stringify({
             code: 0,
@@ -1331,7 +1349,7 @@ test("模型清单合并全部分组，名字后面带倍率", async () => {
           { status: 200 },
         )
       }
-      if (u.endsWith("/keys")) {
+      if (u.includes("/keys")) {
         if (init?.method === "POST") {
           const body = JSON.parse(String(init.body))
           return new Response(
@@ -1339,7 +1357,16 @@ test("模型清单合并全部分组，名字后面带倍率", async () => {
             { status: 200 },
           )
         }
-        return new Response(JSON.stringify({ code: 0, data: { items: [] } }), { status: 200 })
+        return new Response(
+          JSON.stringify({ code: 0, data: {
+            items: [
+              { id: 1, name: "g3", status: "active", group_id: 3, key: "sk-g3" },
+              { id: 2, name: "g4", status: "active", group_id: 4, key: "sk-g4" },
+            ],
+            page: 1, page_size: 100, total: 2, pages: 1,
+          } }),
+          { status: 200 },
+        )
       }
       if (u.endsWith("/models")) {
         const key = init?.headers?.authorization ?? ""
@@ -1590,7 +1617,7 @@ test("loader 用分组那把 key，并把标记从请求体去掉", async () => 
   }
 })
 
-test("主分组的模型（无标记）也走多把 key 轮询", async () => {
+test("主分组的模型（无标记）用 primaryGroup 那把 key", async () => {
   const original = globalThis.fetch
   try {
     const seen = []
@@ -1602,18 +1629,17 @@ test("主分组的模型（无标记）也走多把 key 轮询", async () => {
     const loader = await plugin.auth.loader(async () => ({
       type: "api",
       key: "sk-main",
-      metadata: { primaryGroup: 7, groupKeys: { 7: ["sk-a", "sk-b", "sk-c"] } },
+      metadata: { primaryGroup: 7, groupKeys: { 7: "sk-primary" } },
     }))
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 3; i++) {
       await loader.fetch("https://api.xingchiapi.com/v1/responses", {
         method: "POST",
         headers: { authorization: "Bearer sk-main", "content-type": "application/json" },
         body: JSON.stringify({ model: "gpt-6.1-sol", input: "hi" }),
       })
     }
-    // 主分组无标记：轮询该分组的三把 key，而不是一直用 sk-main
-    expect(seen.every((a) => a !== "Bearer sk-main")).toBe(true)
-    expect(new Set(seen).size).toBe(3)
+    // 主分组无标记：用 primaryGroup 那把 key
+    expect(seen.every((a) => a === "Bearer sk-primary")).toBe(true)
   } finally {
     globalThis.fetch = original
   }

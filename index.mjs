@@ -97,24 +97,18 @@ const CLAUDE_MARKER = "You are Claude Code, Anthropic's official CLI for Claude.
 // 判定请求体是否指向 Claude 模型：按模型名（Anthropic 系列以 claude- 开头）。
 const CLAUDE_MODEL = /^claude-/i
 // 判定 system / instructions 里是否已带闸门所需的标记（区分大小写）。
-const CLAUDE_GATE = /You are Claude Code/
+// 也认 Claude Agent SDK 的变体：真 Claude Code 有时带这句。
+const CLAUDE_GATE = /You are Claude Code|built on Anthropic's Claude Agent SDK/
 // Claude 上游抖动（502/503）时的有界重试次数。
 const CLAUDE_RETRY_LIMIT = 4
 // 网络层错误（ECONNRESET 等）的重试次数：并发高时代理容易掐连接。
 const NET_RETRY_LIMIT = 3
 
-// 默认并发上限：星驰按「每把密钥」限流，实测单把 key 约 22 并发
-// （2026-12-01 实测：单 key 15 全过、30/50 并发时卡在 22 左右，超出返回
-// 429 gateway_queue_full「Too many pending requests」）。取 20 贴上限留余量。
-// 这个值是「每把 key」的闸，不是每账号——见 keysPerGroup。
-//
-// 提吞吐的正解是「同一分组多把密钥」：并发 ≈ 把数 × 单把并发，
-// 且每把都在消耗、都在攒赠送。实测 3 把 key 各 15 = 45 并发全过。
-const DEFAULT_CONCURRENCY = 20
-
-// 每个分组配几把密钥（可用 options.keysPerGroup 覆盖）。
-const DEFAULT_KEYS_PER_GROUP = 3
-let keysPerGroup = DEFAULT_KEYS_PER_GROUP
+// 默认并发上限：星驰按「账号」限流，面板明确写「并发限制 10」，实测超出会返回
+// 429 gateway_concurrency_limit「Concurrency limit exceeded for user」
+// （错误信息是 for user，即按账号而非按 key，多把 key 也不提高并发上限）。
+// 取 10 与面板一致；可用 options.maxConcurrency 调整。
+const DEFAULT_CONCURRENCY = 10
 
 // 进程内并发闸：按账号（key）限流，超出的请求按到达顺序排队。
 // 上游 429/502 时不会让更多请求涌进去，等一个放行。
@@ -251,6 +245,15 @@ function injectClaudeMarker(text) {
       return null
     }
     body.messages = [{ role: "system", content: CLAUDE_MARKER }, ...body.messages]
+    return JSON.stringify(body)
+  }
+
+  // Anthropic Messages 形态（带 system）：system 可以是字符串或文本块数组。
+  if (body.system !== undefined && body.system !== null) {
+    if (CLAUDE_GATE.test(itemText({ content: body.system }))) return null
+    body.system = Array.isArray(body.system)
+      ? [{ type: "text", text: CLAUDE_MARKER }, ...body.system]
+      : `${CLAUDE_MARKER}\n\n${body.system}`.trim()
     return JSON.stringify(body)
   }
 
@@ -557,14 +560,65 @@ async function listGroups(panelBase, token, ua) {
   }
 }
 
-// 面板里这个账号已有的 key
+// null 表示未能读完，不能当成空列表去创建 key。
 async function listPanelKeys(panelBase, token, ua) {
+  const keys = []
+  const ids = new Set()
+  const signal = AbortSignal.timeout(15000)
+  let size = 100
+  let total, pages
   try {
-    const res = await panelRequest(panelBase, "/keys", { token, ua })
-    if (!res.ok) return []
-    return extractList(res.data)
+    for (let page = 1; ; page++) {
+      const res = await panelRequest(panelBase, `/keys?page=${page}&page_size=${size}`, { token, ua, signal })
+      if (!res.ok) return null
+      const data = res.data
+      const items = extractList(data)
+      if (!Array.isArray(items) || items.some((item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return true
+        const group = item.group_id
+        if (group === null) return false
+        if (typeof group !== "number" && typeof group !== "string") return true
+        const groupId = Number(group)
+        return !Number.isSafeInteger(groupId) || groupId < 1
+      })) return null
+      if (page === 1) {
+        if (data.page === undefined && data.page_size === undefined &&
+            data.total === undefined && data.pages === undefined) {
+          return items.length < size ? items : null
+        }
+        total = data.total
+        size = data.page_size
+        pages = data.pages
+        if (!Number.isSafeInteger(total) || total < 0 || !Number.isSafeInteger(size) || size < 1 ||
+            (pages !== Math.ceil(total / size) && !(total === 0 && pages === 1))) return null
+      }
+      if (data.page !== page || data.page_size !== size || data.total !== total || data.pages !== pages ||
+          items.length !== Math.min(size, total - keys.length)) return null
+      for (const item of items) {
+        if (item.id != null) {
+          if (ids.has(item.id)) return null
+          ids.add(item.id)
+        }
+        keys.push(item)
+      }
+      if (page >= pages) return keys
+    }
   } catch {
-    return []
+    return null
+  }
+}
+
+// 同一进程内让登录的「读完再写」串行；按面板隔离，不依赖会变化的 JWT。
+const panelKeyWrites = new Map()
+async function withPanelKeyWrite(panelBase, run) {
+  const scope = panelUrl(panelBase, "/keys")
+  const previous = panelKeyWrites.get(scope) ?? Promise.resolve()
+  const current = previous.catch(() => {}).then(run)
+  panelKeyWrites.set(scope, current)
+  try {
+    return await current
+  } finally {
+    if (panelKeyWrites.get(scope) === current) panelKeyWrites.delete(scope)
   }
 }
 
@@ -576,66 +630,42 @@ async function createPanelKey(panelBase, token, ua, name, groupId) {
       ua,
       body: { name, group_id: groupId },
     })
-    if (res.ok && res.data?.key) {
-      return { key: res.data.key, id: res.data.id, group_id: groupId }
-    }
+    if (res.ok && typeof res.data?.key === "string") return res.data.key
   } catch {
-    // 忽略
+    // 结果不确定，不能重发创建请求。
   }
-  return null
+  return ""
 }
 
-// 建 key 失败后的冷却（分组 id -> 冷却到期时间戳）。
-// 有些分组不允许建多把 key，或建 key 接口偶发失败；没有冷却的话每次列模型都会
-// 再打一遍面板接口。冷却期内跳过补建，只用手上已有的 key。
-const keyCreateCooldown = new Map()
-const KEY_CREATE_COOLDOWN_MS = 10 * 60 * 1000
-
-// 每个分组配 N 把 key（N = keysPerGroup）：
-//   1) 复用该分组下已有的可用 key；
-//   2) 不够 N 把时，新建补足（名字 magpie-g<分组id>-<序号>）。
-// 多把 key 的意义：星驰按「每把 key」限流（实测约 22 并发/key），N 把就是 N×22，
-// 且每把都在消耗、都在攒赠送。实测 3 把 key 各 15 = 45 并发全过。
-async function ensureGroupKeys(panelBase, token, ua) {
+// 每个分组配一把 key。
+//   provision=false（刷新模型时）：只复用已有 key，不创建、不改绑。
+//   provision=true（登录时）：某分组一把 key 都没有，才新建一把补上。
+async function collectGroupKeys(panelBase, token, ua, primaryKey, provision = false) {
   const groups = await listGroups(panelBase, token, ua)
-  if (!groups.length) return { groups: [], groupKeys: {} }
-  const keys = await listPanelKeys(panelBase, token, ua)
   const groupKeys = {}
-  const keyGroups = {}
-  const want = Math.max(1, keysPerGroup)
-  const now = Date.now()
-  for (const g of groups) {
-    // 该分组下所有可用的现成 key（去重，按面板顺序）
-    const usable = keys.filter(
-      (k) => Number(k?.group_id) === g.id && isActiveKey(k) && typeof k?.key === "string" && k.key,
-    )
-    const picked = []
-    const seen = new Set()
-    for (const k of usable) {
-      if (seen.has(k.key)) continue
-      seen.add(k.key)
-      picked.push(k.key)
-      if (picked.length >= want) break
+  const keyGroups = Object.create(null)
+  const keys = groups.length ? await listPanelKeys(panelBase, token, ua) : null
+  for (const g of keys ? groups : []) {
+    if (groupKeys[g.id]) continue
+    const active = keys.filter((item) => Number(item.group_id) === g.id && isActiveKey(item))
+    // 优先用账号自己那把 key，其次该分组任意一把可用的
+    const existing = active.find((item) => item.key && item.key === primaryKey) ??
+      active.find((item) => typeof item.key === "string" && item.key)
+    let key = existing?.key
+    if (!key && provision && !active.length) {
+      key = await createPanelKey(panelBase, token, ua, `magpie-g${g.id}`, g.id)
+      if (!key) provision = false
     }
-    // 不够就新建补足（冷却期内跳过，避免反复打面板接口）
-    const cooling = (keyCreateCooldown.get(g.id) ?? 0) > now
-    for (let i = picked.length; i < want && !cooling; i++) {
-      const created = await createPanelKey(panelBase, token, ua, `magpie-g${g.id}-${i + 1}`, g.id)
-      if (created?.key && !seen.has(created.key)) {
-        seen.add(created.key)
-        picked.push(created.key)
-      } else {
-        // 建不出来：进冷却，这一轮不再纠缠这个分组
-        keyCreateCooldown.set(g.id, now + KEY_CREATE_COOLDOWN_MS)
-        break
-      }
-    }
-    if (picked.length) {
-      groupKeys[g.id] = picked
-      for (const k of picked) keyGroups[k] = g.id
+    if (key) {
+      groupKeys[g.id] = key
+      keyGroups[key] = g.id
     }
   }
   return { groups, groupKeys, keyGroups }
+}
+
+function ensureGroupKeys(panelBase, token, ua, primaryKey) {
+  return withPanelKeyWrite(panelBase, () => collectGroupKeys(panelBase, token, ua, primaryKey, true))
 }
 
 // 某个 key 能用的模型
@@ -674,36 +704,23 @@ function groupUsable(group, balances) {
   return Number.isFinite(pool) ? pool > 0 : true
 }
 
-// 账号里记着的「每个分组一把或多把 key」。
-// 老数据是字符串（单把），新数据是数组（多把）；统一成数组。
+// 账号里记着的「每个分组一把 key」。
+// 兼容旧的数组格式（早期多密钥版本）：数组取第一把。
 function groupKeysOf(auth) {
   const value = auth?.metadata?.groupKeys
   if (!value || typeof value !== "object") return {}
   const out = {}
   for (const [gid, entry] of Object.entries(value)) {
-    if (typeof entry === "string" && entry) out[gid] = [entry]
+    if (typeof entry === "string" && entry) out[gid] = entry
     else if (Array.isArray(entry)) {
-      const list = entry.filter((k) => typeof k === "string" && k)
-      if (list.length) out[gid] = list
+      const first = entry.find((k) => typeof k === "string" && k)
+      if (first) out[gid] = first
     }
   }
   return out
 }
 
-// 每个分组的轮询游标：同一个分组的多把 key 依次轮换使用。
-const keyCursor = new Map()
-
-// 从某个分组的多把 key 里轮询取一把。
-function pickGroupKey(keys) {
-  if (!Array.isArray(keys) || !keys.length) return ""
-  if (keys.length === 1) return keys[0]
-  const id = keys.join("\n")
-  const index = (keyCursor.get(id) ?? 0) % keys.length
-  keyCursor.set(id, index + 1)
-  return keys[index]
-}
-
-// 把每个分组的 key（一把或多把）记到账号里，loader 才知道请求该用哪把。
+// 把每个分组的 key 记到账号里，loader 才知道请求该用哪把。
 async function saveGroupKeys(input, auth, groupKeys, primary) {
   try {
     const metadata = { ...(auth?.metadata ?? {}), groupKeys, primaryGroup: primary }
@@ -968,6 +985,8 @@ function wireEntry(entry, { apiId, name, rate, reasoning = true } = {}) {
     ...entry,
     id: apiId ?? entry.id,
     name: name ?? entry.name,
+    // 全部走 Responses：Claude 经实测（claude-opus-4-8/5/5-5）走 /v1/responses
+    // 完全可用（含流式、工具、推理），无需另开 Anthropic 通道。
     api: { id: apiId ?? entry.id, url: BASE_URL, npm: "@ai-sdk/openai" },
     capabilities: {
       temperature: true,
@@ -1259,9 +1278,8 @@ export const _internal = {
   acquireSlot,
   holdSlotUntilDone,
   DEFAULT_CONCURRENCY,
-  DEFAULT_KEYS_PER_GROUP,
   groupKeysOf,
-  pickGroupKey,
+  collectGroupKeys,
   ensureGroupKeys,
   formatTokens,
   pickUserAgent,
@@ -1301,12 +1319,9 @@ export const XingchiPlugin = async (input, options) => {
   // 不选则沿用上游 agent 自带的 UA（若网关放行）。
   const userAgent = resolveUserAgent(options?.userAgent)
   const historyPacking = options?.historyPacking !== false
-  // options.maxConcurrency：覆盖每把 key 的并发上限（实测星驰单把 key 约 22 并发，默认取 20）。
+  // options.maxConcurrency：覆盖每个账号的并发上限（星驰面板写「并发限制 10」，默认 10）。
   const limit = Number(options?.maxConcurrency)
   activeLimit = Number.isSafeInteger(limit) && limit > 0 ? limit : DEFAULT_CONCURRENCY
-  // options.keysPerGroup：每个分组配几把 key（并发 = 把数 × 单把并发）。
-  const perGroup = Number(options?.keysPerGroup)
-  keysPerGroup = Number.isSafeInteger(perGroup) && perGroup > 0 ? perGroup : DEFAULT_KEYS_PER_GROUP
   const turnLimits = createTurnLimitCache(magpieDir)
 
   return {
@@ -1322,13 +1337,10 @@ export const XingchiPlugin = async (input, options) => {
 
     auth: {
       provider: PROVIDER,
-      // magpie 的请求队列按这个数给每个账号留出空位。
-      // 星驰按每把 key 限流（实测约 22 并发/key）；每个分组配 keysPerGroup 把，
-      // 并发 ≈ 单把 × 把数（默认 20 × 3 = 60）。
-      // 分组数在登录后才确定，这里给的是下限（按一个分组算），
-      // 真正的限流由下面的进程内闸按实际 key 精确执行。
-      // 可在账号上或 options.maxConcurrency 覆盖单把并发。
-      maxConcurrency: activeLimit * keysPerGroup,
+      // magpie 的请求队列按这个数给每个账号留出空位，避免一次把上游打满。
+      // 星驰面板写「并发限制 10」，按账号算（错误信息 for user，多把 key 也不提高）。
+      // 可在账号上或 options.maxConcurrency 覆盖。
+      maxConcurrency: activeLimit,
       methods: [
         {
           // 点一下就能登录：起一个浏览器窗口让用户正常登录，
@@ -1412,6 +1424,7 @@ export const XingchiPlugin = async (input, options) => {
                 panelBase,
                 accessToken,
                 ua,
+                key,
               )
               groupKeys = gk
               primaryGroup = keyGroups[key] ?? groups[0]?.id ?? 0
@@ -1694,7 +1707,6 @@ export const XingchiPlugin = async (input, options) => {
           // 这样流式请求不会提前让出并发名额。
           async fetch(input, init) {
             const headers = new Headers(init?.headers)
-            headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
             if (!headers.get("authorization")) headers.set("authorization", `Bearer ${key}`)
 
             let body = init?.body
@@ -1715,19 +1727,19 @@ export const XingchiPlugin = async (input, options) => {
               const text = typeof body === "string" ? body : new TextDecoder().decode(body)
               let normalized = normalizeResponsesBody(text, { historyPacking: false })
 
-              // 模型 id 上带着分组标记时：换成那个分组的 key（多把时轮询），并把标记去掉。
+              // 模型 id 上带着分组标记时：换成那个分组的 key，并把标记去掉。
               const marked = modelInBody(text)
               if (marked) {
-                const groupKey = pickGroupKey(groupKeysOf(auth)[marked.group])
+                const groupKey = groupKeysOf(auth)[marked.group]
                 if (groupKey) headers.set("authorization", `Bearer ${groupKey}`)
                 normalized = stripModelMark(normalized, marked.raw)
               } else {
-                // 主分组的模型 id 不带标记（只有它省略 -g<id>）。这里也走轮询，
-                // 否则主分组只能吃一把 key 的并发，享受不到多密钥。没有分组信息
-                // （只用 API key 的账号）就原样用账号自己的 key。
+                // 主分组的模型 id 不带标记（只有它省略 -g<id>）。用账号记着的
+                // primaryGroup 找到主分组那把 key。没有分组信息（只用 API key 的
+                // 账号）就原样用账号自己的 key。
                 const primary = auth?.metadata?.primaryGroup
                 if (primary !== undefined && primary !== null && primary !== "") {
-                  const groupKey = pickGroupKey(groupKeysOf(auth)[String(primary)])
+                  const groupKey = groupKeysOf(auth)[String(primary)]
                   if (groupKey) headers.set("authorization", `Bearer ${groupKey}`)
                 }
               }
@@ -1766,6 +1778,9 @@ export const XingchiPlugin = async (input, options) => {
               body = encode(serialized)
               replayable = true
             }
+            // 普通 Responses 走预设 UA；Claude 请求保留调用方真实客户端 UA
+            // （上游实测 Claude 只看系统提示身份，UA 预设反而可能不像真 Claude Code）。
+            if (!claudeRequest) headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
 
             let uaRetried = false
             let turnRetried = false
@@ -1802,7 +1817,7 @@ export const XingchiPlugin = async (input, options) => {
                 await new Promise((r) => setTimeout(r, 300 * netRetries))
                 continue
               }
-              const canFallbackUa = fetched.status === 403 && replayable && !uaRetried &&
+              const canFallbackUa = !claudeRequest && fetched.status === 403 && replayable && !uaRetried &&
                 headers.get("user-agent") !== DEFAULT_UA
               const inspected = scope || canFallbackUa ? await inspectStreamTurnLimit(fetched,
                 (_limit, feedback) => rememberFeedback(feedback), { peek: (historyPacking && !turnRetried && canPack) || canFallbackUa })
@@ -1898,14 +1913,17 @@ export const XingchiPlugin = async (input, options) => {
         const ua = pickUserAgent(null, userAgent)
         const token = String(panelTokenOf(auth) ?? "").trim()
 
-        // 有面板会话：把每个分组（渠道）的模型都列出来，名字后面带倍率。
+        // 有面板会话：只用现有 key 列分组模型，刷新不向面板写入 key。
         // 每把 key 只属于一个分组，所以每个分组各配一把 key；模型 id 上带
         // "-g<分组id>" 标记，经 apiId 传到 loader，由 loader 换成那把 key。
         if (token) {
           try {
-            const { groups, groupKeys } = await ensureGroupKeys(panelBase, token, ua)
+            const { groups, groupKeys, keyGroups } = await collectGroupKeys(panelBase, token, ua, key)
             if (groups.length && Object.keys(groupKeys).length) {
-              const primary = Number(auth?.metadata?.primaryGroup ?? groups[0].id)
+              const savedPrimary = Number(auth?.metadata?.primaryGroup ?? 0)
+              const primary = savedPrimary && (!groupKeys[savedPrimary] || groupKeys[savedPrimary] === key)
+                ? savedPrimary
+                : keyGroups[key] ?? groups[0]?.id ?? 0
               // 先把分组本身放进缓存并落盘：没有面板会话的账号只等这一份。
               groupCache = {
                 groups: Object.fromEntries(
@@ -1931,7 +1949,7 @@ export const XingchiPlugin = async (input, options) => {
               }
 
               for (const g of groups) {
-                const gkey = pickGroupKey(groupKeys[g.id])
+                const gkey = groupKeys[g.id]
                 if (!gkey) continue
                 const rows = await listModelsForKey(gkey, ua)
                 for (const row of rows) {

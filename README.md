@@ -18,8 +18,8 @@
 | **丢弃 input 里的 system 角色** | 只发 system 时报 `input … must be provided` | 提升为 `instructions` |
 | **会话轮次上限**（如 100 轮 / 20 轮，随通道变） | 历史过长报 `session_turn_limit_exceeded` | 动态学习上限，自动把旧历史封装成原文 JSON |
 | **Claude 模型只放行「Claude Code 客户端」** | 一律 `403 本站 Claude 模型仅支持 Claude Code 客户端使用` | 自动补系统提示词标记 + 客户端伴随头（见下） |
-| **按分组（渠道）划分模型**，一把 key 只属一个分组 | 只能看到一个渠道 | 每个分组配多把 key（默认 3 把轮询），同时列出全部渠道并标倍率 |
-| **单把 key 约 22 并发上限** | 超出返回 `429 gateway_queue_full` | 同分组多把 key 轮询，并发按把数翻倍（见「并发控制与多密钥」） |
+| **按分组（渠道）划分模型**，一把 key 只属一个分组 | 只能看到一个渠道 | 每个分组配一把 key，同时列出全部渠道并标倍率 |
+| **账号并发上限 10** | 超出返回 `429 gateway_concurrency_limit` | 进程内排队闸按账号限流，超出按到达顺序排队（见「并发控制」） |
 | **签到在面板 `/api/v1`，用网页 JWT** | API key 签不了到 | 浏览器登录 / 网页令牌两种方式自动签到 |
 
 ## 安装
@@ -97,12 +97,15 @@ Cloudflare Turnstile 挡着，程序化提交会被拒（`turnstile verification
 3. 如果有一把插件自己建的（名字是 `magpie`）没绑分组，给它补上分组；
 4. 都没有就新建一把，**并且带上 `group_id`**。
 
-### 每个分组配多把 key（默认 3 把）
+### 每个分组配一把 key
 
-星驰按**每把 key 约 22 并发**限流。为了把并发顶满，插件为每个分组准备多把 key
-（默认 3 把）：先复用该分组已有的可用 key，不够才新建（名字 `magpie-g<分组id>-<序号>`），
-请求在几把 key 之间轮询。详见后文「[并发控制与多密钥](#并发控制与多密钥)」。
-把 `keysPerGroup` 设成 1 即退回"每个分组一把 key"。
+一个分组（渠道）只配一把 key：登录时优先复用面板里该分组已有的可用 key，一把都没有才
+新建（名字 `magpie-g<分组id>`）。**刷新模型只复用已有 key，不创建、不改绑**，所以刷模型
+不会在面板里乱建 key。新增渠道没有 key 时，重新登录一次即可补上。
+
+> 曾试过「一个分组配多把 key 轮询」来叠加并发，但星驰的并发是**按账号**限的（错误信息
+> `Concurrency limit exceeded for user`），多把 key 属于同一账号，并不会提高并发上限，
+> 所以已改回一把 key。
 
 ### 多账号
 
@@ -542,9 +545,10 @@ Codex 会话，沿用当前会话的工作目录和 Magpie 模型路由，发出
 
 所以「同时显示全部渠道」的做法是：
 
-1. 插件读面板的分组清单（`/api/v1/groups/available`），每个分组各配 `keysPerGroup`
-   把 key（默认 3 把；现成的优先复用，不够再建，名字 `magpie-g<分组id>-<序号>`）；
-2. 每个分组的模型清单都用**该分组的一把 key** 去问网关；
+1. 插件读面板的分组清单（`/api/v1/groups/available`），并查完现有 key 的所有分页。
+   刷新模型只复用已有 key，不在面板创建或改绑；只有登录时才给缺 key 的分组补一把
+   （名字 `magpie-g<分组id>`）。列表读取不完整时不会补建；
+2. 每个分组的模型清单都用**该分组的那把 key** 去问网关；
 3. 同一个模型在多个分组都有时，各算一条，显示名后面带倍率：
 
    | 模型 id | 显示名 |
@@ -553,8 +557,8 @@ Codex 会话，沿用当前会话的工作目录和 Magpie 模型路由，发出
    | `gpt-6.1-sol-g4` | GPT-6.1 Sol · 1x |
 
 4. 模型 id 上的 `-g<分组id>` 标记经 `apiId` 传到 loader，loader 据此换成那个分组的
-   key（多把时轮询），并把标记从请求体里去掉再发给厂商。主分组的模型 id 不带标记，
-   loader 会用账号记着的 `primaryGroup` 找到主分组，同样轮询它的多把 key。
+   key，并把标记从请求体里去掉再发给厂商。主分组的模型 id 不带标记，loader 会用账号
+   记着的 `primaryGroup` 找到主分组那把 key。
 
 **余额不足的渠道会标出来。** 有些分组从「专属余额」里扣钱（`balance_source:
 dedicated`），账号没有那笔余额时列出来也是 503，所以名字后面会加「（余额不足）」，
@@ -604,49 +608,30 @@ xhigh / max（magpie 还会自己加一个 ultra，它发出去时按 max 处理
 - 上游的 `/v1/chat/completions` 已停用（`chat_completions_disabled`），
   只能用 Responses API。
 
-## 并发控制与多密钥
+## 并发控制
 
-星驰是公益中转站，**按「每把密钥」限流**，而且用得越多赠送越多——所以并发要顶满，
-不是压低。实测（2026-12-01，`gpt-6.1-sol`）：
+星驰面板明确写着**「并发限制 10」**，实测（2026-12-01）也证实这是**按账号**算的：
+超出返回 `429 gateway_concurrency_limit`「Concurrency limit exceeded **for user**」。
+多把 key 属于同一个账号，并**不会**提高这个上限（试过 3 把 key 各 5 = 15 并发，一样被拦），
+所以插件只用一个分组一把 key，不做多密钥轮询。
 
-| 场景 | 结果 |
-| --- | --- |
-| 单 key 15 并发 | 15/15 全过 |
-| 单 key 30 并发 | 22/30，8 个 `429 gateway_queue_full` |
-| 单 key 50 并发 | 22/50，28 个 `429 gateway_queue_full` |
-| **3 把 key 各 15 = 45 并发** | **45/45 全过** |
+插件从两层控制并发：
 
-结论：**限制是「每把 key 约 22 并发」，不是「每账号」**。同样的 45 并发，单把 key 会被
-`429 Too many pending requests` 拦掉一半，分摊到 3 把 key 就全过——所以多把 key 确实能
-把并发叠加。插件默认按单把 **20** 并发（贴着实测上限 22，留余量），每组 3 把 ≈ 60 并发。
-
-### 设计：每个分组 3 把 key（默认）
-
-1. **自动补齐**：插件为每个分组准备 `keysPerGroup` 把 key（默认 **3**）。先复用面板里
-   该分组已有的可用 key（去重后按顺序取），不够的部分才在面板里新建，命名形如
-   `magpie-g<分组ID>-1`、`magpie-g<分组ID>-2`……已经够数就一把都不建。
-2. **轮询派发**：同一分组的请求按到达顺序轮流落到这几把 key 上（round-robin），
-   每把 key 各自的进程内闸独立计数，所以分组总并发 ≈ `单把并发 × 把数`。
-3. **声明 `maxConcurrency`**：向 magpie 声明的值是 `单把并发 × 把数`（默认 `20 × 3 = 60`），
-   magpie 的请求队列据此为该账号留空位。
-4. **进程内排队闸**：每把 key 在途请求最多 20 个，其余按到达顺序排队，等前一个响应体读完
-   或取消才放行。这一层覆盖 magpie 队列看不到的情况——多个 magpie 进程、旧版本宿主，
-   避免把单把 key 的并发挤爆成 `429 gateway_queue_full`。
+1. **声明 `maxConcurrency`**（默认 **10**）：magpie 的请求队列按这个数为每个账号留出空位。
+2. **进程内排队闸**：同一账号同时在途的请求最多 10 个，其余按到达顺序排队，等前一个响应体
+   读完或取消才放行。这一层覆盖 magpie 队列看不到的情况——多个 magpie 进程、旧版本宿主，
+   避免把同一账号的 10 并发挤爆成 `429`。
 
 流式响应会一直占用槽位到流结束，避免长连接把名额提前让出。网络错误（ECONNRESET 等）
-和 Claude 上游 502 会自动重试（同一把 key、带退避，最多 3～4 次）；轮询换 key 发生在
-**每次新请求**之间，请求内的重试不换 key（保证会话上下文一致）。
+和 Claude 上游 502 会自动重试（带退避，最多 3～4 次）。
 
-> 为什么不是"压并发"？星驰按 key 限流，压并发等于自废武功。多把 key 轮询既顶满额度，
-> 又不给单把 key 制造排队延迟。
-
-想调整可用插件选项覆盖（`maxConcurrency` 是**单把**并发，`keysPerGroup` 是每组把数）：
+想调整可用插件选项覆盖：
 
 ```sh
-magpie plugin options magpie-plugin-xingchi '{"maxConcurrency": 20, "keysPerGroup": 3}'
+magpie plugin options magpie-plugin-xingchi '{"maxConcurrency": 10}'
 ```
 
-也可以在 magpie 的账号设置上单独覆盖。把 `keysPerGroup` 设成 1 即退回"每分组一把 key"。
+也可以在 magpie 的账号设置上单独覆盖。
 
 ## 用量与账号卡片
 
@@ -711,19 +696,19 @@ A：星驰一把 API key 只属于一个分组。插件会为每个可用分组�
 从而同时列出全部渠道；只有 API key 的账号靠 `xingchi-groups.json` 缓存标出倍率。
 
 **Q：插件会不会在面板里建一堆 key？**
-A：默认每个分组 3 把（`keysPerGroup` 可调）。插件优先复用该分组已有的可用 key，
-只有不够时才新建，命名 `magpie-g<分组id>-<序号>`，已经够数就一把都不建。若某分组
-不允许建多把 key，插件会进入 10 分钟冷却，期间只用手上已有的 key，不会反复打面板接口。
+A：不会。每个分组只配一把 key，且**刷新模型只复用已有 key，不创建、不改绑**；只有登录时
+某分组一把 key 都没有，才补建一把（`magpie-g<分组id>`）。列表读取不完整时也不会补建。
 
 **Q：并发到底是多少？限的是「每把 key」还是「每账号」？**
-A：限的是**每把 key**（实测约 22 并发/key），不是每账号——同样的 45 并发，单把 key 会被
-`429 gateway_queue_full` 拦掉一半，分摊到 3 把 key 就全过。插件默认单把 20、每组 3 把，
-所以单分组约 60 并发；多分组再相加。想改就
-`magpie plugin options magpie-plugin-xingchi '{"maxConcurrency":20,"keysPerGroup":3}'`。
+A：限的是**每账号 10 并发**（面板「并发限制 10」；错误信息 `Concurrency limit exceeded
+for user`）。多把 key 属于同一账号，不会提高上限，所以插件只用一个分组一把 key。
+想改就 `magpie plugin options magpie-plugin-xingchi '{"maxConcurrency":10}'`。
 
 **Q：想改客户端身份 / UA？**
 A：`magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'`，
 可选 `opencode`（默认）/`claude`/`cline`/`cursor`/`omp`/`pi`/`kilo`/`roo` 或完整 UA。
+**Claude 模型例外**：保留调用方真实客户端 UA（不套预设、不做 UA 回退），因为上游只看
+系统提示里的 Claude Code 身份，套预设反而不像真 Claude Code。
 
 ## 测试
 
@@ -732,8 +717,8 @@ bun test                                        # 离线：协议改写、Claude
 XINGCHI_API_KEY=sk-… bun run scripts/smoke.mjs   # 打真实网关
 ```
 
-当前离线测试：**211 项、739 个断言全部通过**（含 Claude 标记注入、chat 格式、
-`max` 不降级、强制 `tool_choice` 降级、并发闸、多密钥轮询等新增用例）。
+当前离线测试：**210 项、735 个断言全部通过**（含 Claude 标记注入、chat 格式、
+`max` 不降级、强制 `tool_choice` 降级、并发闸、分组 key 分页读取与刷新不建 key 等用例）。
 
 ## 致谢
 
