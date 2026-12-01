@@ -33,6 +33,8 @@ const {
   stripModelMark,
   listGroups,
   ensureGroupKeys,
+  groupKeysOf,
+  pickGroupKey,
   UA_PRESETS,
   DEFAULT_UA,
 } = _internal
@@ -240,6 +242,61 @@ test("formatTokens 紧凑格式", () => {
   expect(formatTokens(NaN)).toBe("0")
 })
 
+// ---- 网络错误重试 ------------------------------------------------------
+
+test("网络错误（ECONNRESET）会被重试，最终成功", async () => {
+  const plugin = await XingchiPlugin({ directory: "" }, {})
+  const auth = { type: "api", key: "sk-net-retry" }
+  const loader = await plugin.auth.loader(async () => auth)
+  let calls = 0
+  const original = globalThis.fetch
+  globalThis.fetch = async () => {
+    calls++
+    if (calls < 3) throw Object.assign(new Error("socket closed"), { code: "ECONNRESET" })
+    return Response.json({ ok: true })
+  }
+  try {
+    const res = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.1-sol", input: "hi" }),
+    })
+    expect(res.status).toBe(200)
+    expect(calls).toBe(3)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("网络错误超过重试上限后抛出", async () => {
+  const plugin = await XingchiPlugin({ directory: "" }, {})
+  const auth = { type: "api", key: "sk-net-fail" }
+  const loader = await plugin.auth.loader(async () => auth)
+  let calls = 0
+  const original = globalThis.fetch
+  globalThis.fetch = async () => {
+    calls++
+    throw Object.assign(new Error("socket closed"), { code: "ECONNRESET" })
+  }
+  try {
+    let threw = false
+    try {
+      await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.1-sol", input: "hi" }),
+      })
+    } catch {
+      threw = true
+    }
+    expect(threw).toBe(true)
+    // 1 次原始 + 3 次重试
+    expect(calls).toBe(4)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
 // ---- 并发闸 ------------------------------------------------------------
 
 test("auth 钩子声明 maxConcurrency", async () => {
@@ -247,14 +304,34 @@ test("auth 钩子声明 maxConcurrency", async () => {
   expect(plugin.auth.maxConcurrency).toBeGreaterThan(0)
 })
 
+test("默认并发上限为 10（星驰一把密钥 10 并发）", async () => {
+  const { _internal: internals } = await import("../index.mjs")
+  expect(internals.DEFAULT_CONCURRENCY).toBe(10)
+})
+
+test("options.maxConcurrency 可覆盖单把并发（声明值 = 单把 × 每组把数）", async () => {
+  const plugin = await XingchiPlugin({ directory: "" }, { maxConcurrency: 3 })
+  // 默认每组 3 把：3 × 3 = 9
+  expect(plugin.auth.maxConcurrency).toBe(9)
+  // 恢复默认，避免影响其他测试
+  await XingchiPlugin({ directory: "" }, {})
+})
+
+test("options.keysPerGroup 可覆盖每组把数", async () => {
+  const plugin = await XingchiPlugin({ directory: "" }, { keysPerGroup: 5 })
+  expect(plugin.auth.maxConcurrency).toBe(10 * 5)
+  await XingchiPlugin({ directory: "" }, {})
+})
+
 test("并发闸：同一账号同时最多 N 个在途，其余排队", async () => {
   const { _internal: internals } = await import("../index.mjs")
   // 用一个独立 key，避免与其他测试互相影响
   const k = "sk-concurrency-test"
+  const limit = internals.DEFAULT_CONCURRENCY
   let peak = 0
   let running = 0
   const tasks = []
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < limit + 8; i++) {
     tasks.push((async () => {
       const release = await internals.acquireSlot(k)
       running++
@@ -265,7 +342,7 @@ test("并发闸：同一账号同时最多 N 个在途，其余排队", async ()
     })())
   }
   await Promise.all(tasks)
-  expect(peak).toBeLessThanOrEqual(4)
+  expect(peak).toBeLessThanOrEqual(limit)
   expect(peak).toBeGreaterThan(1)
 })
 
@@ -273,9 +350,10 @@ test("并发闸：释放槽位后等待者按顺序放行", async () => {
   const { _internal: internals } = await import("../index.mjs")
   const k = "sk-fifo-test"
   const order = []
-  // 先占满 4 个
+  // 先占满默认并发数
+  const limit = internals.DEFAULT_CONCURRENCY
   const holders = []
-  for (let i = 0; i < 4; i++) holders.push(await internals.acquireSlot(k))
+  for (let i = 0; i < limit; i++) holders.push(await internals.acquireSlot(k))
   const waiters = []
   for (let i = 0; i < 3; i++) {
     waiters.push(internals.acquireSlot(k).then((release) => { order.push(i); release() }))
@@ -1168,7 +1246,7 @@ test("分组清单读出倍率", async () => {
   }
 })
 
-test("每个分组配一把 key：现成的优先，没有就建", async () => {
+test("每个分组配多把 key：现成的优先复用，不够再建", async () => {
   const original = globalThis.fetch
   try {
     const created = []
@@ -1191,12 +1269,15 @@ test("每个分组配一把 key：现成的优先，没有就建", async () => {
           const body = JSON.parse(String(init.body))
           created.push(body)
           return new Response(
-            JSON.stringify({ code: 0, data: { id: 99, key: "sk-new-" + body.group_id, group_id: body.group_id } }),
+            JSON.stringify({ code: 0, data: { id: 99 + created.length, key: `sk-new-${body.group_id}-${created.length}`, group_id: body.group_id } }),
             { status: 200 },
           )
         }
         return new Response(
-          JSON.stringify({ code: 0, data: { items: [{ id: 1, name: "mine", status: "active", group_id: 3, key: "sk-old" }] } }),
+          JSON.stringify({ code: 0, data: { items: [
+            { id: 1, name: "mine", status: "active", group_id: 3, key: "sk-old-3" },
+            { id: 2, name: "mine2", status: "active", group_id: 3, key: "sk-old-3b" },
+          ] } }),
           { status: 200 },
         )
       }
@@ -1204,13 +1285,33 @@ test("每个分组配一把 key：现成的优先，没有就建", async () => {
     }
     const { groups, groupKeys } = await ensureGroupKeys("https://api.xingchiapi.com", "tok", "omp/1")
     expect(groups.length).toBe(2)
-    expect(groupKeys["3"]).toBe("sk-old")
-    expect(groupKeys["4"]).toBe("sk-new-4")
-    expect(created.length).toBe(1)
-    expect(created[0].group_id).toBe(4)
+    // 分组 3 已有两把，复用 + 新建一把补到 3 把
+    expect(groupKeys["3"].length).toBe(3)
+    expect(groupKeys["3"][0]).toBe("sk-old-3")
+    expect(groupKeys["3"][1]).toBe("sk-old-3b")
+    // 分组 4 一把都没有，新建 3 把
+    expect(groupKeys["4"].length).toBe(3)
+    expect(created.length).toBe(4) // 分组3补1 + 分组4建3
+    expect(created.every((c) => c.group_id === 3 || c.group_id === 4)).toBe(true)
   } finally {
     globalThis.fetch = original
   }
+})
+
+test("groupKeysOf 兼容旧的单把字符串格式", () => {
+  const auth = { metadata: { groupKeys: { 3: "sk-one", 4: ["a", "b"] } } }
+  const out = groupKeysOf(auth)
+  expect(out["3"]).toEqual(["sk-one"])
+  expect(out["4"]).toEqual(["a", "b"])
+})
+
+test("pickGroupKey 轮询多把 key", () => {
+  const keys = ["k1", "k2", "k3"]
+  const seen = []
+  for (let i = 0; i < 6; i++) seen.push(pickGroupKey(keys))
+  expect(seen).toEqual(["k1", "k2", "k3", "k1", "k2", "k3"])
+  expect(pickGroupKey([])).toBe("")
+  expect(pickGroupKey(["only"])).toBe("only")
 })
 
 test("模型清单合并全部分组，名字后面带倍率", async () => {
@@ -1484,6 +1585,35 @@ test("loader 用分组那把 key，并把标记从请求体去掉", async () => 
     })
     expect(seenAuth).toBe("Bearer sk-main")
     expect(JSON.parse(seenBody).model).toBe("gpt-6.1-sol")
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("主分组的模型（无标记）也走多把 key 轮询", async () => {
+  const original = globalThis.fetch
+  try {
+    const seen = []
+    globalThis.fetch = async (input, init) => {
+      seen.push(init?.headers?.authorization ?? init?.headers?.get?.("authorization"))
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    const plugin = await XingchiPlugin({ client: {} }, {})
+    const loader = await plugin.auth.loader(async () => ({
+      type: "api",
+      key: "sk-main",
+      metadata: { primaryGroup: 7, groupKeys: { 7: ["sk-a", "sk-b", "sk-c"] } },
+    }))
+    for (let i = 0; i < 4; i++) {
+      await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+        method: "POST",
+        headers: { authorization: "Bearer sk-main", "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.1-sol", input: "hi" }),
+      })
+    }
+    // 主分组无标记：轮询该分组的三把 key，而不是一直用 sk-main
+    expect(seen.every((a) => a !== "Bearer sk-main")).toBe(true)
+    expect(new Set(seen).size).toBe(3)
   } finally {
     globalThis.fetch = original
   }

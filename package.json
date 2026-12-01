@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-xingchi",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "magpie provider plugin: 星驰 (api.xingchiapi.com) OpenAI Responses 网关，支持浏览器登录、每日签到与 Claude 模型",
   "type": "module",
   "main": "./index.mjs",
@@ -41,7 +41,7 @@
       "en": "Xingchi (api.xingchiapi.com) OpenAI Responses gateway for coding agents: browser sign-in, multiple accounts, daily check-in, and Claude models.",
       "zh": "星驰（api.xingchiapi.com）OpenAI Responses 网关：浏览器点击登录、支持多账号、可每日签到，并支持 Claude 模型。"
     },
-    "maxConcurrency": 4,
+    "maxConcurrency": 10,
     "options": {
       "historyPacking": true,
       "codexAutoHandoff": false,
