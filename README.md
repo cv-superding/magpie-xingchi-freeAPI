@@ -670,6 +670,10 @@ XINGCHI_API_KEY=sk-… bun run scripts/smoke.mjs   # 打真实网关
 当前离线测试：**198 项、713 个断言全部通过**（含 Claude 标记注入、chat 格式、
 `max` 不降级、强制 `tool_choice` 降级等新增用例）。
 
+## 致谢
+
+感谢 [postdare](https://github.com/postdare) 与所有贡献者。
+
 ## 许可
 
-[MIT](LICENSE)。基于 [postdare/magpie-plugin-xingchi](https://github.com/postdare/magpie-plugin-xingchi) 二次开发。
+[MIT](LICENSE)。
