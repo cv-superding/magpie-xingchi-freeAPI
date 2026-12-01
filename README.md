@@ -1,26 +1,43 @@
-# magpie-plugin-xingchi
+# magpie-xingchi-freeAPI-
 
-星驰 API 网关（<https://api.xingchiapi.com>）的 magpie / OpenCode 供应商插件。
+星驰 API 网关（<https://api.xingchiapi.com>）的 **magpie / OpenCode** 供应商插件，
+在原 `magpie-plugin-xingchi` 基础上**新增 Claude（Anthropic）模型支持**并做了健壮性加固。
 
-网关是 OpenAI Responses 兼容的编程客户端网关，只放行已知的编程客户端；插件负责
-三件网关特有的事：**User-Agent 白名单**、**Responses 协议改写**和**每日签到**。
+> MIT 协议。仅供个人学习与自用，使用前请自行确认符合服务商的使用条款。
+
+## 这个插件解决什么问题
+
+星驰网关是「OpenAI Responses 兼容」的编程客户端网关，但它有几处**非标准行为**，
+直接接会踩坑。插件把它们全部抹平，让 magpie / OpenCode 像用官方 OpenAI / Anthropic
+一样用星驰：
+
+| 网关特性 | 不处理会怎样 | 插件怎么做 |
+| --- | --- | --- |
+| **UA 白名单**：只放行已知编程客户端 | Bun 默认 UA 被 `403 client_not_allowed` | 自动换成白名单内的真实客户端 UA |
+| **无 Responses 会话链**：拒绝 `previous_response_id` / `store:true` | 请求被拒 | 强制 `store:false`、删掉 `previous_response_id`、每轮全量回放 |
+| **丢弃 input 里的 system 角色** | 只发 system 时报 `input … must be provided` | 提升为 `instructions` |
+| **会话轮次上限**（如 100 轮 / 20 轮，随通道变） | 历史过长报 `session_turn_limit_exceeded` | 动态学习上限，自动把旧历史封装成原文 JSON |
+| **Claude 模型只放行「Claude Code 客户端」** | 一律 `403 本站 Claude 模型仅支持 Claude Code 客户端使用` | 自动补系统提示词标记 + 客户端伴随头（见下） |
+| **按分组（渠道）划分模型**，一把 key 只属一个分组 | 只能看到一个渠道 | 每个分组各配一把 key，同时列出全部渠道并标倍率 |
+| **签到在面板 `/api/v1`，用网页 JWT** | API key 签不了到 | 浏览器登录 / 网页令牌两种方式自动签到 |
 
 ## 安装
 
 ```sh
-magpie plugin add postdare/magpie-plugin-xingchi   # 从 GitHub 装
-magpie plugin login xingchi                        # 选一种登录方式
-magpie provider test xingchi                       # 冒烟
-magpie quota                                       # 看额度
+# 从 GitHub 安装（本仓库）
+magpie plugin add github:cv-superding/magpie-xingchi-freeAPI-
+
+# 或者克隆下来就地加载
+git clone https://github.com/cv-superding/magpie-xingchi-freeAPI-.git
+magpie plugin add ./magpie-xingchi-freeAPI-
+
+# 登录（选一种方式）、冒烟、看额度
+magpie plugin login xingchi
+magpie provider test xingchi
+magpie quota
 ```
 
-也可以把仓库克隆下来就地加载：
-
-```sh
-magpie plugin add ./magpie-plugin-xingchi
-```
-
-之后模型以 `xingchi/gpt-5.6` 这样的 id 出现。
+之后模型以 `xingchi/gpt-6.1-sol`、`xingchi/claude-opus-4-8` 这样的 id 出现。
 
 ## 三种登录方式
 
@@ -144,6 +161,36 @@ magpie quota        # 额度窗口上会多一个「每日签到」条目
 会话过期时插件会用 `refresh_token` 调 `POST /api/v1/auth/refresh` 换一张新令牌，
 并把它写回账号，所以正常情况下不会中途掉线。浏览器登录的账号还挂了 magpie 的
 `auth.refresh` 钩子：令牌快过期时 magpie 会主动续期并写回。
+
+## Claude 模型（Anthropic 上游）⭐ 本仓库新增
+
+网关把 Claude 模型（`claude-opus-4-8`、`claude-opus-5`、`claude-opus-5-5` 等）
+单独路由到 Anthropic 上游，并且**只放行「Claude Code 客户端」**。实测门槛是：
+
+> 请求体里的 `system` / `instructions` 必须含有区分大小写的
+> `You are Claude Code` 子串，否则一律返回
+> `403 client_not_allowed`（「本站 Claude 模型仅支持 Claude Code 客户端使用」）。
+> 光换 UA 不够——`claude-cli` UA、`anthropic-beta`、`x-stainless-*` 头单独都不行；
+> `Claude Code`（缺 `You are`）、全小写、`you are Claude Code`（大小写不符）也都被拒。
+
+插件对 Claude 模型自动处理，**其他模型保持原样**：
+
+| 处理 | 说明 |
+| --- | --- |
+| 补系统提示词标记 | 在 `instructions` 前补 `You are Claude Code, Anthropic's official CLI for Claude.`；已有则不重复加。若没有 instructions 但有 system 消息，则不动 system、另补 instructions |
+| 补客户端伴随头 | `anthropic-beta: claude-code-20250219,oauth-2025-04-20`、`x-app: cli`、`x-stainless-*`（模拟真实客户端；网关不据此校验，但真实流量会带） |
+| 推理档位不降级 | gpt 上游把 `max` 静默忽略、插件落到 `xhigh`；Claude 上游实测 `minimal/low/medium/high/xhigh/max` 全可用，**保留 `max`** |
+| 强制 `tool_choice` 自动降级 | `claude-opus-5-5` 拒绝强制调用（`does not support forced tool_choice`），遇到时自动改成 `auto` 并重试一次；`claude-opus-4-8` 支持强制调用 |
+
+协议仍走 Responses：`/v1/responses` 对 Claude 模型完全可用（含流式、工具、推理），
+无需另开 Anthropic 协议通道。工具能力仍按上文「按模型的上游通道」实测决定。
+
+模型规格（`models.dev`，2026-11-20）：三个 Claude 模型均为
+`context: 1000000`、`output: 128000`。
+
+> 实测 2026-12-01：`claude-opus-4-8` 最稳定；`claude-opus-5-5` 可用但
+> 拒绝强制 `tool_choice`；`claude-opus-5` 当时上游持续 502。上游账号池约有一半
+> 概率返回 `502 Upstream service temporarily unavailable`，重试即可。
 
 ## 选 UA
 
@@ -581,9 +628,48 @@ xhigh / max（magpie 还会自己加一个 ultra，它发出去时按 max 处理
 用了「网页令牌」登录时，账号卡片上还会多一个「每日签到」的窗口，显示今天是否已签、
 累计签到次数。这是 `aside` 窗口，不参与路由决策。
 
-## 自行测试
+## 常见问题（FAQ）
+
+**Q：Claude 模型一直报 `403 本站 Claude 模型仅支持 Claude Code 客户端使用`？**
+A：本插件已自动补标记，正常情况下不会出现。若你用自己的脚本直连，务必在请求体
+`system`（Anthropic `/v1/messages`）或 `instructions`（Responses）里带上区分大小写的
+`You are Claude Code` 子串；只换 UA、只加 `anthropic-beta` 都无效。
+
+**Q：Claude 模型偶发 `502 Upstream service temporarily unavailable`？**
+A：星驰把 Claude 路由到上游账号池，池子约有一半概率抖动。插件对 Claude 请求做了
+**有界带退避重试（最多 4 次，仅 502/503，输出已开始则不重试）**，通常能自动吸收。
+若持续失败，多半是该模型当前没有可用上游账号，换个模型或稍后再试。
+
+**Q：`claude-opus-5-5` 报 `does not support forced tool_choice`？**
+A：该模型拒绝强制工具调用。插件会自动降级成 `auto` 并重试一次，真实带工具请求
+仍可正常工作。`claude-opus-4-8` 支持强制调用。
+
+**Q：为什么 Claude 的 `max` 思考档位没被降级成 `xhigh`？**
+A：gpt 上游会静默忽略 `max`，插件才降到 `xhigh`；Anthropic 上游实测支持 `max`，
+所以保留。两个模型走不同逻辑，互不影响。
+
+**Q：只有 API key、没有网页令牌，能签到吗？**
+A：不能。签到用面板 JWT 鉴权，API key 会被判 `INVALID_TOKEN`。请用「浏览器登录」
+或「网页令牌」方式登录。
+
+**Q：一把 key 为什么只能看到一个渠道？**
+A：星驰一把 API key 只属于一个分组。插件会为每个可用分组各取/建一把 key，
+从而同时列出全部渠道；只有 API key 的账号靠 `xingchi-groups.json` 缓存标出倍率。
+
+**Q：想改客户端身份 / UA？**
+A：`magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'`，
+可选 `opencode`（默认）/`claude`/`cline`/`cursor`/`omp`/`pi`/`kilo`/`roo` 或完整 UA。
+
+## 测试
 
 ```sh
-bun test                                        # 离线：协议、动态上限、历史合并、流式错误、续接、认证、签到及冒烟判定
+bun test                                        # 离线：协议改写、Claude 标记注入、动态上限、历史合并、流式错误、续接、认证、签到
 XINGCHI_API_KEY=sk-… bun run scripts/smoke.mjs   # 打真实网关
 ```
+
+当前离线测试：**198 项、713 个断言全部通过**（含 Claude 标记注入、chat 格式、
+`max` 不降级、强制 `tool_choice` 降级等新增用例）。
+
+## 许可
+
+[MIT](LICENSE)。基于 [postdare/magpie-plugin-xingchi](https://github.com/postdare/magpie-plugin-xingchi) 二次开发。

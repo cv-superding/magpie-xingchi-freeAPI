@@ -77,6 +77,116 @@ const UA_PRESETS = {
 const DEFAULT_UA_KEY = "opencode"
 const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
 
+// ---- Claude 模型（Anthropic 上游） --------------------------------------
+//
+// 网关把 Claude 模型单独路由到 Anthropic 上游，并要求「Claude Code 客户端」
+// 身份：请求体里的 system / instructions 必须含有区分大小写的
+// "You are Claude Code" 子串，否则一律 403 client_not_allowed——
+// 光换 UA 不够，必须带这句系统提示词（实测：
+//   "You are Claude Code" 通过；"Claude Code"、小写、"you are Claude Code" 都 403）。
+//
+// 协议仍走 Responses：/v1/responses 对 Claude 模型完全可用（含流式、工具、
+// 推理），所以无需另开 Anthropic 协议通道。指纹伴随头（anthropic-beta +
+// x-stainless-*）也一并补上，模拟真实 Claude Code 客户端。
+//
+// 与 gpt 模型的两处差异：
+//   1) 推理档位：Claude 直接支持 max，不能套用 gpt 的 max→xhigh 降级；
+//   2) 强制 tool_choice：部分 Claude 模型（如 claude-opus-5-5）拒绝
+//      "does not support forced tool_choice"，需自动降级为 auto。
+const CLAUDE_MARKER = "You are Claude Code, Anthropic's official CLI for Claude."
+// 判定请求体是否指向 Claude 模型：按模型名（Anthropic 系列以 claude- 开头）。
+const CLAUDE_MODEL = /^claude-/i
+// 判定 system / instructions 里是否已带闸门所需的标记（区分大小写）。
+const CLAUDE_GATE = /You are Claude Code/
+// Claude 上游抖动（502/503）时的有界重试次数。
+const CLAUDE_RETRY_LIMIT = 4
+
+// 已知拒绝强制 tool_choice 的模型（实测 claude-opus-5-5 返回
+// "does not support forced tool_choice; use auto or none"）。
+// 无法预先列全，运行时遇到该错误也会自动降级并记住。
+const CLAUDE_NO_FORCED_TOOL = new Set(["claude-opus-5-5"])
+
+function isClaudeModel(model) {
+  return typeof model === "string" && CLAUDE_MODEL.test(model.trim())
+}
+
+// 给 Claude Code 客户端身份补的伴随头（模拟真实客户端；网关不据此校验，
+// 但真实的 Claude Code 会发送，一并补上更接近真实流量）。
+function claudeFingerprintHeaders() {
+  // OS / 架构跟随真实运行环境，不写死（网关不据此校验，但真实客户端会发送）。
+  const platform = process.platform
+  const os = platform === "win32" ? "Windows" : platform === "darwin" ? "MacOS" : "Linux"
+  const arch = process.arch === "arm64" ? "arm64" : "x64"
+  return {
+    "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
+    "x-app": "cli",
+    "x-stainless-lang": "js",
+    "x-stainless-package-version": "0.60.0",
+    "x-stainless-runtime": "node",
+    "x-stainless-runtime-version": "v22.11.0",
+    "x-stainless-os": os,
+    "x-stainless-arch": arch,
+  }
+}
+
+// 把闸门标记补进 instructions / input 里的 system 消息；已有则不重复加。
+// 返回改过的文本（无变化时返回 null）。
+function injectClaudeMarker(text) {
+  let body
+  try {
+    body = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!body || typeof body !== "object") return null
+  if (!isClaudeModel(body.model)) return null
+
+  // chat/completions 形态（带 messages）：补一条 system 消息。
+  if (Array.isArray(body.messages)) {
+    if (body.messages.some((m) => m && (m.role === "system" || m.role === "developer") && CLAUDE_GATE.test(itemText(m)))) {
+      return null
+    }
+    body.messages = [{ role: "system", content: CLAUDE_MARKER }, ...body.messages]
+    return JSON.stringify(body)
+  }
+
+  // 已有 instructions：把标记加在最前面，保留原文（含非字符串的异常形态，转成文本）。
+  if (body.instructions !== undefined && body.instructions !== null) {
+    const existing = typeof body.instructions === "string" ? body.instructions : itemText({ content: body.instructions })
+    if (CLAUDE_GATE.test(existing)) return null
+    body.instructions = `${CLAUDE_MARKER}\n\n${existing}`.trim()
+    return JSON.stringify(body)
+  }
+  // 没有 instructions：input 里若已有带标记的 system/developer 消息，就不重复加。
+  if (Array.isArray(body.input)) {
+    for (const item of body.input) {
+      if (item && typeof item === "object" && (item.role === "system" || item.role === "developer")) {
+        if (CLAUDE_GATE.test(itemText(item))) return null
+      }
+    }
+  }
+  // 都没有：补一条 instructions。
+  body.instructions = CLAUDE_MARKER
+  return JSON.stringify(body)
+}
+
+// 去掉强制 tool_choice，改成 auto（Claude 部分模型拒绝强制调用）。
+function relaxForcedToolChoice(text) {
+  let body
+  try {
+    body = JSON.parse(text)
+  } catch {
+    return text
+  }
+  if (!body || typeof body !== "object") return text
+  const choice = body.tool_choice
+  if (choice && typeof choice === "object" && choice.type !== "auto" && choice.type !== "none") {
+    body.tool_choice = "auto"
+    return JSON.stringify(body)
+  }
+  return text
+}
+
 // 文本模型的静态兜底清单（网关另有 gpt-image-* 图片模型，其生图接口对本账号未开通，故不暴露）。
 // context/output 取上游模型目录（https://models.dev/api.json，2026-11-20）中的总上下文/输出值。
 // GPT-6.1 Sol 按用户指定使用模型 API 规格 1050000/128000；星驰该 Key 的 Codex 清单
@@ -103,6 +213,11 @@ const MODELS = {
   "gpt-5.3-codex-spark": { name: "GPT-5.3 Codex Spark", context: 128000, output: 32000, efforts: ["low", "medium", "high", "xhigh", "max"] },
   "gpt-5.2": { name: "GPT-5.2", context: 400000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
   "codex-auto-review": { name: "Codex Auto Review", context: 128000, output: 32768, efforts: ["low", "medium", "high", "xhigh", "max"] },
+  // Anthropic Claude（网关单独路由到 Anthropic 上游）。context/output 取 models.dev
+  // 的 1000000/128000；推理档位实测 minimal/low/medium/high/xhigh/max 全部可用。
+  "claude-opus-5-5": { name: "Claude Opus 5.5", context: 1000000, output: 128000, efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] },
+  "claude-opus-5": { name: "Claude Opus 5", context: 1000000, output: 128000, efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] },
+  "claude-opus-4-8": { name: "Claude Opus 4.8", context: 1000000, output: 128000, efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] },
 }
 
 // ---- 面板 API（每日签到） -----------------------------------------------
@@ -624,13 +739,17 @@ function normalizeResponsesBody(text, { historyPacking = true, maxTurns, maxMode
   if ("previous_response_id" in body) delete body.previous_response_id
   body.store = false
 
-  // 推理档位：上游只认 high 和 xhigh —— 它把 max 静默忽略（既不推理也不给摘要），
+  // 推理档位：gpt 上游只认 high 和 xhigh —— 它把 max 静默忽略（既不推理也不给摘要），
   // 所以 max/ultra 落到 xhigh，那是它真正支持的最高档。magpie 的 fitEffort 会把
   // ultra 映射成 max 发过来，一并落下来。
+  //
+  // Claude 模型不同：Anthropic 上游实测直接支持 max（minimal…max 全可用），
+  // 不能降级，否则会白白丢掉最高档。
   if (body.reasoning && typeof body.reasoning === "object") {
     const effort = String(body.reasoning.effort ?? "").toLowerCase()
     let next = body.reasoning
-    if (effort === "max" || effort === "ultra") next = { ...next, effort: "xhigh" }
+    const claude = isClaudeModel(body.model)
+    if (!claude && (effort === "max" || effort === "ultra")) next = { ...next, effort: "xhigh" }
     // 明确要一次摘要（上游愿意转发时一定转发）
     if (next.summary === undefined) next = { ...next, summary: "auto" }
     body.reasoning = next
@@ -720,15 +839,21 @@ function setToolSupport(entry, supported) {
 // 表示"这次没测出来"，调用方应保留原值而不是当成 false。
 async function probeToolSupport(baseUrl, key, model, ua) {
   try {
+    const claude = isClaudeModel(model)
+    const headers = {
+      authorization: `Bearer ${key}`,
+      "content-type": "application/json",
+      "user-agent": ua,
+    }
+    if (claude) Object.assign(headers, claudeFingerprintHeaders())
     const res = await fetch(`${baseUrl}/responses`, {
       method: "POST",
-      headers: {
-        authorization: `Bearer ${key}`,
-        "content-type": "application/json",
-        "user-agent": ua,
-      },
+      headers,
       body: JSON.stringify({
         model,
+        // Claude 模型要求 system/instructions 里带 "You are Claude Code"，
+        // 否则探测本身就会被 403 拒绝，误判成"不支持工具"。
+        ...(claude ? { instructions: CLAUDE_MARKER } : {}),
         input: "probe",
         tools: [
           {
@@ -738,7 +863,11 @@ async function probeToolSupport(baseUrl, key, model, ua) {
             parameters: { type: "object", properties: {}, additionalProperties: false },
           },
         ],
-        tool_choice: { type: "function", name: "probe_tool" },
+        // 强制 tool_choice 能可靠触发通道检查；但部分 Claude 模型拒绝强制调用，
+        // 那些用 auto（真实带工具请求也可用），不影响"是否支持工具"的判定。
+        tool_choice: claude && CLAUDE_NO_FORCED_TOOL.has(model)
+          ? "auto"
+          : { type: "function", name: "probe_tool" },
         max_output_tokens: 16,
       }),
       // 单个探测卡住不能拖垮整个模型列表
@@ -746,6 +875,11 @@ async function probeToolSupport(baseUrl, key, model, ua) {
     })
     const text = await res.text()
     if (res.ok) return true
+    // 模型拒绝强制 tool_choice：改用 auto 再探一次（不直接判定为"不支持"）。
+    if (claude && /does not support forced tool[_ ]?choice/i.test(text)) {
+      CLAUDE_NO_FORCED_TOOL.add(model)
+      return await probeToolSupport(baseUrl, key, model, ua)
+    }
     let message = text
     try {
       message = JSON.parse(text)?.error?.message ?? text
@@ -952,6 +1086,12 @@ function emailOf(auth) {
 
 export const _internal = {
   normalizeResponsesBody,
+  isClaudeModel,
+  injectClaudeMarker,
+  relaxForcedToolChoice,
+  claudeFingerprintHeaders,
+  CLAUDE_MARKER,
+  CLAUDE_NO_FORCED_TOOL,
   pickUserAgent,
   resolveUserAgent,
   uaToken,
@@ -1352,6 +1492,8 @@ export const XingchiPlugin = async (input, options) => {
             let modelScope
             let encode
             let canPack = false
+            // Claude 模型要补客户端身份（标记 + 伴随头）；记录当前请求是不是 Claude。
+            let claudeRequest = false
             const packingOptions = async () => {
               const [maxTurns, maxModelTurns] = await Promise.all([turnLimits.get(scope), turnLimits.get(modelScope)])
               return { historyPacking, maxTurns, maxModelTurns }
@@ -1366,6 +1508,23 @@ export const XingchiPlugin = async (input, options) => {
                 const groupKey = groupKeysOf(auth)[marked.group]
                 if (groupKey) headers.set("authorization", `Bearer ${groupKey}`)
                 normalized = stripModelMark(normalized, marked.raw)
+              }
+
+              // Claude 模型：网关要求 "Claude Code 客户端" 身份。补系统提示词标记
+              // （不加就 403），并补真实客户端会带的伴随头。其他模型保持原样。
+              let parsedModel
+              try {
+                parsedModel = JSON.parse(normalized)?.model
+              } catch {}
+              if (isClaudeModel(parsedModel)) {
+                claudeRequest = true
+                const withMarker = injectClaudeMarker(normalized)
+                if (withMarker !== null) normalized = withMarker
+                // 已知拒绝强制 tool_choice 的模型：直接改成 auto，省一次失败往返。
+                if (CLAUDE_NO_FORCED_TOOL.has(parsedModel)) normalized = relaxForcedToolChoice(normalized)
+                for (const [name, value] of Object.entries(claudeFingerprintHeaders())) {
+                  if (!headers.get(name)) headers.set(name, value)
+                }
               }
 
               originalText = normalized
@@ -1388,6 +1547,8 @@ export const XingchiPlugin = async (input, options) => {
 
             let uaRetried = false
             let turnRetried = false
+            let toolChoiceRetried = false
+            let claudeRetries = 0
             for (;;) {
               const sentHistory = scope ? JSON.parse(serialized).input : undefined
               const sentModels = countResponsesModelTurns(sentHistory)
@@ -1427,6 +1588,34 @@ export const XingchiPlugin = async (input, options) => {
                 headers.set("user-agent", DEFAULT_UA)
                 if (res.body) await res.body.cancel().catch(() => {})
                 continue
+              }
+              // Claude 上游账号池约一半概率返回 502 抖动（Upstream service temporarily
+              // unavailable / All available accounts exhausted）。做有界、带退避的重试，
+              // 不重试明确失败或输出已开始的情况。这是额外重试，不改变原有错误语义。
+              if (claudeRequest && replayable && claudeRetries < CLAUDE_RETRY_LIMIT && !outputStarted &&
+                  (res.status === 502 || res.status === 503)) {
+                claudeRetries++
+                if (res.body) await res.body.cancel().catch(() => {})
+                await new Promise((r) => setTimeout(r, 400 * claudeRetries))
+                continue
+              }
+              // Claude 模型拒绝强制 tool_choice：记住并降级成 auto，重试一次。
+              if (claudeRequest && replayable && !toolChoiceRetried && !outputStarted) {
+                const peek = res.headers.get("content-type")?.includes("text/event-stream")
+                  ? "" : await res.clone().text()
+                if (/does not support forced tool[_ ]?choice/i.test(peek)) {
+                  const model = JSON.parse(serialized)?.model
+                  if (model) CLAUDE_NO_FORCED_TOOL.add(model)
+                  const relaxed = relaxForcedToolChoice(serialized)
+                  if (relaxed !== serialized) {
+                    toolChoiceRetried = true
+                    serialized = relaxed
+                    originalText = relaxForcedToolChoice(originalText)
+                    body = encode(relaxed)
+                    if (res.body) await res.body.cancel().catch(() => {})
+                    continue
+                  }
+                }
               }
               if (scope && feedback !== undefined) {
                 await rememberFeedback(feedback)

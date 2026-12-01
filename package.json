@@ -1,7 +1,7 @@
 {
   "name": "magpie-plugin-xingchi",
-  "version": "0.3.0",
-  "description": "magpie provider plugin: 星驰 (api.xingchiapi.com) OpenAI Responses 网关，支持浏览器登录与每日签到",
+  "version": "0.4.0",
+  "description": "magpie provider plugin: 星驰 (api.xingchiapi.com) OpenAI Responses 网关，支持浏览器登录、每日签到与 Claude 模型",
   "type": "module",
   "main": "./index.mjs",
   "files": [
@@ -28,18 +28,18 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/postdare/magpie-plugin-xingchi.git"
+    "url": "git+https://github.com/cv-superding/magpie-xingchi-freeAPI-.git"
   },
   "bugs": {
-    "url": "https://github.com/postdare/magpie-plugin-xingchi/issues"
+    "url": "https://github.com/cv-superding/magpie-xingchi-freeAPI-/issues"
   },
-  "homepage": "https://github.com/postdare/magpie-plugin-xingchi#readme",
+  "homepage": "https://github.com/cv-superding/magpie-xingchi-freeAPI-#readme",
   "magpie": {
-    "icon": "https://raw.githubusercontent.com/postdare/magpie-plugin-xingchi/main/icon.svg",
+    "icon": "https://raw.githubusercontent.com/cv-superding/magpie-xingchi-freeAPI-/main/icon.svg",
     "name": "星驰 Xingchi",
     "summary": {
-      "en": "Xingchi (api.xingchiapi.com) OpenAI Responses gateway for coding agents: browser sign-in, multiple accounts and daily check-in.",
-      "zh": "星驰（api.xingchiapi.com）OpenAI Responses 网关：浏览器点击登录、支持多账号、可每日签到。"
+      "en": "Xingchi (api.xingchiapi.com) OpenAI Responses gateway for coding agents: browser sign-in, multiple accounts, daily check-in, and Claude models.",
+      "zh": "星驰（api.xingchiapi.com）OpenAI Responses 网关：浏览器点击登录、支持多账号、可每日签到，并支持 Claude 模型。"
     },
     "maxConcurrency": 4,
     "options": {

@@ -143,6 +143,92 @@ test("max/ultra 落到 xhigh（上游只认 high 和 xhigh）", () => {
   }
 })
 
+// ---- Claude 模型：网关要求 "Claude Code 客户端" 身份 ----------------------
+
+const { isClaudeModel, injectClaudeMarker, relaxForcedToolChoice, claudeFingerprintHeaders, CLAUDE_MARKER, CLAUDE_NO_FORCED_TOOL } = _internal
+
+test("isClaudeModel 只认 claude- 前缀", () => {
+  expect(isClaudeModel("claude-opus-4-8")).toBe(true)
+  expect(isClaudeModel("claude-opus-5-5")).toBe(true)
+  expect(isClaudeModel("Claude-Opus-5")).toBe(true)
+  expect(isClaudeModel("gpt-6.1-sol")).toBe(false)
+  expect(isClaudeModel("")).toBe(false)
+  expect(isClaudeModel(undefined)).toBe(false)
+})
+
+test("Claude 模型补 instructions 标记", () => {
+  const out = injectClaudeMarker(JSON.stringify({ model: "claude-opus-4-8", input: "hi" }))
+  expect(JSON.parse(out).instructions.startsWith(CLAUDE_MARKER)).toBe(true)
+})
+
+test("Claude 模型已有 instructions 时把标记加在前面，保留原文", () => {
+  const out = injectClaudeMarker(JSON.stringify({ model: "claude-opus-4-8", input: "hi", instructions: "Extra rules." }))
+  const parsed = JSON.parse(out)
+  expect(parsed.instructions).toContain(CLAUDE_MARKER)
+  expect(parsed.instructions).toContain("Extra rules.")
+})
+
+test("已经带标记时不重复注入", () => {
+  const body = JSON.stringify({ model: "claude-opus-4-8", input: "hi", instructions: CLAUDE_MARKER })
+  expect(injectClaudeMarker(body)).toBe(null)
+})
+
+test("system 消息里已有标记时不重复注入", () => {
+  const body = JSON.stringify({
+    model: "claude-opus-4-8",
+    input: [{ role: "system", content: `x ${CLAUDE_MARKER}` }, { role: "user", content: "hi" }],
+  })
+  expect(injectClaudeMarker(body)).toBe(null)
+})
+
+test("非 Claude 模型不注入", () => {
+  expect(injectClaudeMarker(JSON.stringify({ model: "gpt-6.1-sol", input: "hi" }))).toBe(null)
+})
+
+test("chat 格式（messages）补 system 消息", () => {
+  const out = JSON.parse(injectClaudeMarker(JSON.stringify({ model: "claude-opus-4-8", messages: [{ role: "user", content: "hi" }] })))
+  expect(out.messages[0]).toEqual({ role: "system", content: CLAUDE_MARKER })
+  expect(out.messages[1]).toEqual({ role: "user", content: "hi" })
+})
+
+test("chat 格式已有 system 标记时不重复", () => {
+  const body = JSON.stringify({ model: "claude-opus-4-8", messages: [{ role: "system", content: CLAUDE_MARKER }, { role: "user", content: "hi" }] })
+  expect(injectClaudeMarker(body)).toBe(null)
+})
+
+test("Claude 的 max 档不被降级成 xhigh", () => {
+  const out = JSON.parse(
+    normalizeResponsesBody(JSON.stringify({ model: "claude-opus-4-8", input: "hi", reasoning: { effort: "max" } })),
+  )
+  expect(out.reasoning.effort).toBe("max")
+  expect(out.reasoning.summary).toBe("auto")
+})
+
+test("强制 tool_choice 降级成 auto", () => {
+  const out = JSON.parse(
+    relaxForcedToolChoice(JSON.stringify({ model: "claude-opus-5-5", tool_choice: { type: "function", name: "x" }, input: "hi" })),
+  )
+  expect(out.tool_choice).toBe("auto")
+})
+
+test("auto / none 的 tool_choice 保持原样", () => {
+  for (const tc of ["auto", "none"]) {
+    const out = JSON.parse(relaxForcedToolChoice(JSON.stringify({ model: "claude-opus-5-5", tool_choice: tc, input: "hi" })))
+    expect(out.tool_choice).toBe(tc)
+  }
+})
+
+test("指纹伴随头齐全且含 anthropic-beta", () => {
+  const h = claudeFingerprintHeaders()
+  expect(h["anthropic-beta"]).toContain("claude-code-20250219")
+  expect(h["x-app"]).toBe("cli")
+  expect(h["x-stainless-lang"]).toBe("js")
+})
+
+test("已知拒绝强制 tool_choice 的模型被记录", () => {
+  expect(CLAUDE_NO_FORCED_TOOL.has("claude-opus-5-5")).toBe(true)
+})
+
 test("mapWithLimit 限制并发", async () => {
   let running = 0
   let peak = 0
