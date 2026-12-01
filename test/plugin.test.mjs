@@ -304,9 +304,9 @@ test("auth 钩子声明 maxConcurrency", async () => {
   expect(plugin.auth.maxConcurrency).toBeGreaterThan(0)
 })
 
-test("默认并发上限为 10（星驰一把密钥 10 并发）", async () => {
+test("默认单把并发为 20（星驰按每把 key 限流，实测约 22 并发/key）", async () => {
   const { _internal: internals } = await import("../index.mjs")
-  expect(internals.DEFAULT_CONCURRENCY).toBe(10)
+  expect(internals.DEFAULT_CONCURRENCY).toBe(20)
 })
 
 test("options.maxConcurrency 可覆盖单把并发（声明值 = 单把 × 每组把数）", async () => {
@@ -319,7 +319,7 @@ test("options.maxConcurrency 可覆盖单把并发（声明值 = 单把 × 每�
 
 test("options.keysPerGroup 可覆盖每组把数", async () => {
   const plugin = await XingchiPlugin({ directory: "" }, { keysPerGroup: 5 })
-  expect(plugin.auth.maxConcurrency).toBe(10 * 5)
+  expect(plugin.auth.maxConcurrency).toBe(20 * 5)
   await XingchiPlugin({ directory: "" }, {})
 })
 

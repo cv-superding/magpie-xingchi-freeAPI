@@ -19,7 +19,7 @@
 | **会话轮次上限**（如 100 轮 / 20 轮，随通道变） | 历史过长报 `session_turn_limit_exceeded` | 动态学习上限，自动把旧历史封装成原文 JSON |
 | **Claude 模型只放行「Claude Code 客户端」** | 一律 `403 本站 Claude 模型仅支持 Claude Code 客户端使用` | 自动补系统提示词标记 + 客户端伴随头（见下） |
 | **按分组（渠道）划分模型**，一把 key 只属一个分组 | 只能看到一个渠道 | 每个分组配多把 key（默认 3 把轮询），同时列出全部渠道并标倍率 |
-| **单把 key 只给 10 并发** | 高并发时排队 / 502 | 同分组多把 key 轮询，并发按把数翻倍（见「并发控制与多密钥」） |
+| **单把 key 约 22 并发上限** | 超出返回 `429 gateway_queue_full` | 同分组多把 key 轮询，并发按把数翻倍（见「并发控制与多密钥」） |
 | **签到在面板 `/api/v1`，用网页 JWT** | API key 签不了到 | 浏览器登录 / 网页令牌两种方式自动签到 |
 
 ## 安装
@@ -99,7 +99,7 @@ Cloudflare Turnstile 挡着，程序化提交会被拒（`turnstile verification
 
 ### 每个分组配多把 key（默认 3 把）
 
-星驰按**每把 key 10 并发**限流。为了把并发顶满，插件为每个分组准备多把 key
+星驰按**每把 key 约 22 并发**限流。为了把并发顶满，插件为每个分组准备多把 key
 （默认 3 把）：先复用该分组已有的可用 key，不够才新建（名字 `magpie-g<分组id>-<序号>`），
 请求在几把 key 之间轮询。详见后文「[并发控制与多密钥](#并发控制与多密钥)」。
 把 `keysPerGroup` 设成 1 即退回"每个分组一把 key"。
@@ -606,9 +606,19 @@ xhigh / max（magpie 还会自己加一个 ultra，它发出去时按 max 处理
 
 ## 并发控制与多密钥
 
-星驰是公益中转站，**一把密钥只允许 10 个并发**，而且用得越多赠送越多——所以并发要顶满，
-不是压低。问题在于：一个分组（渠道）只配一把 key，并发天花板就锁死在 10。插件的解法是
-**给同一个分组配多把 key，请求在几把 key 之间轮询**，把并发天花板按倍数抬上去。
+星驰是公益中转站，**按「每把密钥」限流**，而且用得越多赠送越多——所以并发要顶满，
+不是压低。实测（2026-12-01，`gpt-6.1-sol`）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 单 key 15 并发 | 15/15 全过 |
+| 单 key 30 并发 | 22/30，8 个 `429 gateway_queue_full` |
+| 单 key 50 并发 | 22/50，28 个 `429 gateway_queue_full` |
+| **3 把 key 各 15 = 45 并发** | **45/45 全过** |
+
+结论：**限制是「每把 key 约 22 并发」，不是「每账号」**。同样的 45 并发，单把 key 会被
+`429 Too many pending requests` 拦掉一半，分摊到 3 把 key 就全过——所以多把 key 确实能
+把并发叠加。插件默认按单把 **20** 并发（贴着实测上限 22，留余量），每组 3 把 ≈ 60 并发。
 
 ### 设计：每个分组 3 把 key（默认）
 
@@ -617,23 +627,23 @@ xhigh / max（magpie 还会自己加一个 ultra，它发出去时按 max 处理
    `magpie-g<分组ID>-1`、`magpie-g<分组ID>-2`……已经够数就一把都不建。
 2. **轮询派发**：同一分组的请求按到达顺序轮流落到这几把 key 上（round-robin），
    每把 key 各自的进程内闸独立计数，所以分组总并发 ≈ `单把并发 × 把数`。
-3. **声明 `maxConcurrency`**：向 magpie 声明的值是 `单把并发 × 把数`（默认 `10 × 3 = 30`），
+3. **声明 `maxConcurrency`**：向 magpie 声明的值是 `单把并发 × 把数`（默认 `20 × 3 = 60`），
    magpie 的请求队列据此为该账号留空位。
-4. **进程内排队闸**：每把 key 在途请求最多 10 个，其余按到达顺序排队，等前一个响应体读完
+4. **进程内排队闸**：每把 key 在途请求最多 20 个，其余按到达顺序排队，等前一个响应体读完
    或取消才放行。这一层覆盖 magpie 队列看不到的情况——多个 magpie 进程、旧版本宿主，
-   避免把单把 key 的 10 并发挤爆成 502。
+   避免把单把 key 的并发挤爆成 `429 gateway_queue_full`。
 
 流式响应会一直占用槽位到流结束，避免长连接把名额提前让出。网络错误（ECONNRESET 等）
 和 Claude 上游 502 会自动重试（同一把 key、带退避，最多 3～4 次）；轮询换 key 发生在
 **每次新请求**之间，请求内的重试不换 key（保证会话上下文一致）。
 
-> 为什么不是"同账号 4 并发"？星驰按 key 限流，压并发等于自废武功。多把 key 轮询既顶满
-> 额度，又不给单把 key 制造排队延迟。
+> 为什么不是"压并发"？星驰按 key 限流，压并发等于自废武功。多把 key 轮询既顶满额度，
+> 又不给单把 key 制造排队延迟。
 
 想调整可用插件选项覆盖（`maxConcurrency` 是**单把**并发，`keysPerGroup` 是每组把数）：
 
 ```sh
-magpie plugin options magpie-plugin-xingchi '{"maxConcurrency": 10, "keysPerGroup": 3}'
+magpie plugin options magpie-plugin-xingchi '{"maxConcurrency": 20, "keysPerGroup": 3}'
 ```
 
 也可以在 magpie 的账号设置上单独覆盖。把 `keysPerGroup` 设成 1 即退回"每分组一把 key"。
@@ -705,9 +715,11 @@ A：默认每个分组 3 把（`keysPerGroup` 可调）。插件优先复用该�
 只有不够时才新建，命名 `magpie-g<分组id>-<序号>`，已经够数就一把都不建。若某分组
 不允许建多把 key，插件会进入 10 分钟冷却，期间只用手上已有的 key，不会反复打面板接口。
 
-**Q：并发到底是多少？**
-A：单把 key 10 并发，默认每组 3 把轮询，所以单分组约 30 并发；多分组再相加。
-想改就 `magpie plugin options magpie-plugin-xingchi '{"maxConcurrency":10,"keysPerGroup":3}'`。
+**Q：并发到底是多少？限的是「每把 key」还是「每账号」？**
+A：限的是**每把 key**（实测约 22 并发/key），不是每账号——同样的 45 并发，单把 key 会被
+`429 gateway_queue_full` 拦掉一半，分摊到 3 把 key 就全过。插件默认单把 20、每组 3 把，
+所以单分组约 60 并发；多分组再相加。想改就
+`magpie plugin options magpie-plugin-xingchi '{"maxConcurrency":20,"keysPerGroup":3}'`。
 
 **Q：想改客户端身份 / UA？**
 A：`magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude"}'`，

@@ -103,14 +103,14 @@ const CLAUDE_RETRY_LIMIT = 4
 // 网络层错误（ECONNRESET 等）的重试次数：并发高时代理容易掐连接。
 const NET_RETRY_LIMIT = 3
 
-// 默认并发上限：星驰是一把密钥 10 并发（公益站，用得越多赠送越多）。
-// 声明给 magpie 的队列，并在这里再做一个进程内的排队闸，双保险
-// （magpie 的队列看不到两个 magpie 进程或旧版本宿主的情况）。
-// 想更保守或更大，可用 options.maxConcurrency 覆盖。
+// 默认并发上限：星驰按「每把密钥」限流，实测单把 key 约 22 并发
+// （2026-12-01 实测：单 key 15 全过、30/50 并发时卡在 22 左右，超出返回
+// 429 gateway_queue_full「Too many pending requests」）。取 20 贴上限留余量。
+// 这个值是「每把 key」的闸，不是每账号——见 keysPerGroup。
 //
-// 提吞吐的正解是「同一分组多把密钥」：并发 = 把数 × 10，
-// 且每把都在消耗、都在攒赠送。见 keysPerGroup。
-const DEFAULT_CONCURRENCY = 10
+// 提吞吐的正解是「同一分组多把密钥」：并发 ≈ 把数 × 单把并发，
+// 且每把都在消耗、都在攒赠送。实测 3 把 key 各 15 = 45 并发全过。
+const DEFAULT_CONCURRENCY = 20
 
 // 每个分组配几把密钥（可用 options.keysPerGroup 覆盖）。
 const DEFAULT_KEYS_PER_GROUP = 3
@@ -594,8 +594,8 @@ const KEY_CREATE_COOLDOWN_MS = 10 * 60 * 1000
 // 每个分组配 N 把 key（N = keysPerGroup）：
 //   1) 复用该分组下已有的可用 key；
 //   2) 不够 N 把时，新建补足（名字 magpie-g<分组id>-<序号>）。
-// 多把 key 的意义：星驰按「每把 key 10 并发」计，N 把就是 N×10，
-// 且每把都在消耗、都在攒赠送。
+// 多把 key 的意义：星驰按「每把 key」限流（实测约 22 并发/key），N 把就是 N×22，
+// 且每把都在消耗、都在攒赠送。实测 3 把 key 各 15 = 45 并发全过。
 async function ensureGroupKeys(panelBase, token, ua) {
   const groups = await listGroups(panelBase, token, ua)
   if (!groups.length) return { groups: [], groupKeys: {} }
@@ -1301,7 +1301,7 @@ export const XingchiPlugin = async (input, options) => {
   // 不选则沿用上游 agent 自带的 UA（若网关放行）。
   const userAgent = resolveUserAgent(options?.userAgent)
   const historyPacking = options?.historyPacking !== false
-  // options.maxConcurrency：覆盖每个账号的并发上限（星驰默认一把 key 10 并发）。
+  // options.maxConcurrency：覆盖每把 key 的并发上限（实测星驰单把 key 约 22 并发，默认取 20）。
   const limit = Number(options?.maxConcurrency)
   activeLimit = Number.isSafeInteger(limit) && limit > 0 ? limit : DEFAULT_CONCURRENCY
   // options.keysPerGroup：每个分组配几把 key（并发 = 把数 × 单把并发）。
@@ -1323,7 +1323,8 @@ export const XingchiPlugin = async (input, options) => {
     auth: {
       provider: PROVIDER,
       // magpie 的请求队列按这个数给每个账号留出空位。
-      // 星驰一把 key 10 并发；每个分组配 keysPerGroup 把，并发 = 单把 × 把数。
+      // 星驰按每把 key 限流（实测约 22 并发/key）；每个分组配 keysPerGroup 把，
+      // 并发 ≈ 单把 × 把数（默认 20 × 3 = 60）。
       // 分组数在登录后才确定，这里给的是下限（按一个分组算），
       // 真正的限流由下面的进程内闸按实际 key 精确执行。
       // 可在账号上或 options.maxConcurrency 覆盖单把并发。
