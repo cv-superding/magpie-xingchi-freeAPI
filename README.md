@@ -1,4 +1,4 @@
-# magpie-xingchi-freeAPI-
+# magpie-xingchi-freeAPI
 
 星驰 API 网关（<https://api.xingchiapi.com>）的 **magpie / OpenCode** 供应商插件，
 在原 `magpie-plugin-xingchi` 基础上**新增 Claude（Anthropic）模型支持**并做了健壮性加固。
@@ -25,11 +25,11 @@
 
 ```sh
 # 从 GitHub 安装（本仓库）
-magpie plugin add github:cv-superding/magpie-xingchi-freeAPI-
+magpie plugin add github:cv-superding/magpie-xingchi-freeAPI
 
 # 或者克隆下来就地加载
-git clone https://github.com/cv-superding/magpie-xingchi-freeAPI-.git
-magpie plugin add ./magpie-xingchi-freeAPI-
+git clone https://github.com/cv-superding/magpie-xingchi-freeAPI.git
+magpie plugin add ./magpie-xingchi-freeAPI
 
 # 登录（选一种方式）、冒烟、看额度
 magpie plugin login xingchi

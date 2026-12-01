@@ -28,14 +28,14 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cv-superding/magpie-xingchi-freeAPI-.git"
+    "url": "git+https://github.com/cv-superding/magpie-xingchi-freeAPI.git"
   },
   "bugs": {
-    "url": "https://github.com/cv-superding/magpie-xingchi-freeAPI-/issues"
+    "url": "https://github.com/cv-superding/magpie-xingchi-freeAPI/issues"
   },
-  "homepage": "https://github.com/cv-superding/magpie-xingchi-freeAPI-#readme",
+  "homepage": "https://github.com/cv-superding/magpie-xingchi-freeAPI#readme",
   "magpie": {
-    "icon": "https://raw.githubusercontent.com/cv-superding/magpie-xingchi-freeAPI-/main/icon.svg",
+    "icon": "https://raw.githubusercontent.com/cv-superding/magpie-xingchi-freeAPI/main/icon.svg",
     "name": "星驰 Xingchi",
     "summary": {
       "en": "Xingchi (api.xingchiapi.com) OpenAI Responses gateway for coding agents: browser sign-in, multiple accounts, daily check-in, and Claude models.",
