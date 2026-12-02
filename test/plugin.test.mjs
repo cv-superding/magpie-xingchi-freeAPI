@@ -487,11 +487,22 @@ test("refreshPanelSession 换新令牌", async () => {
     expect(renewed.refreshToken).toBe("r2")
     expect(renewed.expiresAt).toBeGreaterThan(Date.now())
 
-    // 没有 refresh_token 就没法续
-    expect(await refreshPanelSession("https://api.xingchiapi.com", "", "omp/1")).toBe(null)
+    // 没有 refresh_token：直接判死（无法续期）
+    const none = await refreshPanelSession("https://api.xingchiapi.com", "", "omp/1")
+    expect(none).toEqual({ dead: true, reason: "NO_REFRESH_TOKEN" })
 
-    // 服务端拒绝 → null
-    globalThis.fetch = async () => new Response(JSON.stringify({ code: 401, message: "nope" }), { status: 401 })
+    // 服务端明确判死（401 REFRESH_TOKEN_INVALID）→ dead
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ code: 401, message: "invalid refresh token", reason: "REFRESH_TOKEN_INVALID" }), { status: 401 })
+    const dead = await refreshPanelSession("https://api.xingchiapi.com", "r1", "omp/1")
+    expect(dead).toEqual({ dead: true, reason: "REFRESH_TOKEN_INVALID" })
+
+    // 5xx 临时故障 → null（不判死，可再试）
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: 500, message: "boom" }), { status: 500 })
+    expect(await refreshPanelSession("https://api.xingchiapi.com", "r1", "omp/1")).toBe(null)
+
+    // 网络异常 → null（不判死）
+    globalThis.fetch = async () => { throw new Error("ECONNRESET") }
     expect(await refreshPanelSession("https://api.xingchiapi.com", "r1", "omp/1")).toBe(null)
   } finally {
     globalThis.fetch = original
@@ -763,6 +774,11 @@ test("轮询超时返回 null", async () => {
   expect(await waitForBrowserSession(evaluate, 30, { pollMs: 1 })).toBe(null)
 })
 
+test("auth 钩子声明 keepAlive:false（关闭后台静默续期，防一次性令牌丢失）", async () => {
+  const plugin = await XingchiPlugin({}, {})
+  expect(plugin.auth.keepAlive).toBe(false)
+})
+
 test("auth.refresh 钩子用 refresh_token 换新会话", async () => {
   const original = globalThis.fetch
   try {
@@ -783,9 +799,11 @@ test("auth.refresh 钩子用 refresh_token 换新会话", async () => {
     expect(renewed.panelToken).toBe("jwt-new")
     expect(renewed.expires).toBeGreaterThan(Date.now())
 
-    // 没有 refresh_token → 不返回任何东西
-    const none = await plugin.auth.refresh({ type: "oauth", access: "sk-3" })
-    expect(none).toEqual({})
+    // 没有 refresh_token → 无法自动续期，标记账号失效（抛 signIn=expired），
+    // 免得 magpie 每天静默重试。
+    let thrown
+    try { await plugin.auth.refresh({ type: "oauth", access: "sk-3" }) } catch (e) { thrown = e }
+    expect(thrown?.signIn).toBe("expired")
   } finally {
     globalThis.fetch = original
   }
@@ -1640,6 +1658,67 @@ test("主分组的模型（无标记）用 primaryGroup 那把 key", async () =>
     }
     // 主分组无标记：用 primaryGroup 那把 key
     expect(seen.every((a) => a === "Bearer sk-primary")).toBe(true)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+// ---- refresh 钩子：一次性轮换令牌的健壮性 --------------------------------
+
+test("refresh：刷新令牌被服务端拒绝时抛 signIn=expired", async () => {
+  const original = globalThis.fetch
+  try {
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ code: 401, message: "invalid refresh token", reason: "REFRESH_TOKEN_INVALID" }), { status: 401 })
+    const plugin = await XingchiPlugin({ client: {} }, {})
+    const auth = { type: "oauth", access: "sk-x", refresh: "rt-dead", metadata: { email: "a@b.c" } }
+    let thrown
+    try { await plugin.auth.refresh(auth) } catch (e) { thrown = e }
+    expect(thrown).toBeTruthy()
+    expect(thrown.signIn).toBe("expired")
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("refresh：没有刷新令牌时抛 signIn=expired", async () => {
+  const plugin = await XingchiPlugin({ client: {} }, {})
+  const auth = { type: "oauth", access: "sk-x", metadata: { email: "a@b.c" } }
+  let thrown
+  try { await plugin.auth.refresh(auth) } catch (e) { thrown = e }
+  expect(thrown?.signIn).toBe("expired")
+})
+
+test("refresh：网络临时故障不判死，返回空对象", async () => {
+  const original = globalThis.fetch
+  try {
+    globalThis.fetch = async () => { throw new Error("ECONNRESET") }
+    const plugin = await XingchiPlugin({ client: {} }, {})
+    const auth = { type: "oauth", access: "sk-x", refresh: "rt-alive", metadata: { email: "a@b.c" } }
+    const out = await plugin.auth.refresh(auth)
+    expect(out).toEqual({})
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("refresh：续期成功时返回新令牌并同步 metadata，同时写回账号", async () => {
+  const original = globalThis.fetch
+  try {
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ code: 0, message: "success", data: { access_token: "panel-new", refresh_token: "rt-new", expires_in: 86400 } }), { status: 200 })
+    let saved = null
+    const plugin = await XingchiPlugin({ client: { auth: { set: async ({ body }) => { saved = body } } } }, {})
+    const auth = { type: "oauth", access: "sk-x", refresh: "rt-old", metadata: { email: "a@b.c", refreshToken: "rt-old", panelToken: "panel-old" } }
+    const out = await plugin.auth.refresh(auth)
+    // 顶层字段更新
+    expect(out.refresh).toBe("rt-new")
+    expect(out.panelToken).toBe("panel-new")
+    // metadata 同步（关键：magpie 只合并返回的字段，不碰未返回的 metadata）
+    expect(out.metadata.refreshToken).toBe("rt-new")
+    expect(out.metadata.panelToken).toBe("panel-new")
+    // 插件自己也写回了一次（双保险）
+    expect(saved?.refresh).toBe("rt-new")
   } finally {
     globalThis.fetch = original
   }

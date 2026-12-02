@@ -403,25 +403,43 @@ function extractList(data) {
 }
 
 // 用 refresh_token 换一个新的面板会话。
+//
+// 星驰的 refresh_token 是「一次性轮换」的：每用一次，服务端立刻作废旧令牌、
+// 发一个新的。所以只要续期成功，返回的新 refreshToken 必须被可靠写回账号，
+// 否则旧令牌已废、新令牌丢失 → 账号永久失效（REFRESH_TOKEN_INVALID）。
+//
+// 返回值：
+//   { accessToken, refreshToken, expiresAt }  续期成功
+//   null                                       没换到（网络故障、5xx、响应异常）
+//   { dead: true, reason }                     服务端明确判死（401 REFRESH_TOKEN_INVALID）
+// 调用方据此区分「临时失败（可再试）」和「永久失效（需重新登录）」。
 async function refreshPanelSession(panelBase, refreshToken, ua, signal) {
-  if (!refreshToken) return null
+  if (!refreshToken) return { dead: true, reason: "NO_REFRESH_TOKEN" }
+  let res
   try {
-    const res = await panelRequest(panelBase, "/auth/refresh", {
+    res = await panelRequest(panelBase, "/auth/refresh", {
       method: "POST",
       body: { refresh_token: refreshToken },
       ua,
       signal,
     })
-    if (!res.ok) return null
-    const data = res.data ?? {}
-    if (!data.access_token) return null
-    return {
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token ?? refreshToken,
-      expiresAt: data.expires_in ? Date.now() + data.expires_in * 1000 : 0,
-    }
   } catch {
+    // 网络层失败：不是账号死了，是这次没连上，允许之后再试。
     return null
+  }
+  if (!res.ok) {
+    // 401 + REFRESH_TOKEN_INVALID：服务端明确说这把刷新令牌已经作废。
+    // 其它状态（5xx、429 等）是临时故障，不能当成账号失效。
+    const dead = res.status === 401 &&
+      (res.reason === "REFRESH_TOKEN_INVALID" || /refresh token/i.test(String(res.message ?? "")))
+    return dead ? { dead: true, reason: res.reason ?? res.message ?? "REFRESH_TOKEN_INVALID" } : null
+  }
+  const data = res.data ?? {}
+  if (!data.access_token) return null
+  return {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token ?? refreshToken,
+    expiresAt: data.expires_in ? Date.now() + data.expires_in * 1000 : 0,
   }
 }
 
@@ -1212,7 +1230,7 @@ async function readPanelUsageWindows(input, auth, panelBase, ua) {
   ])
   if (profile?.status === 401 && !signal.aborted) {
     const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua, signal)
-    if (renewed) {
+    if (renewed && !renewed.dead) {
       await persistPanelSession(input, auth, renewed)
       const [nextCheckin, nextProfile] = await Promise.all([
         checkin?.ok ? checkin : read("/user/checkin", renewed.accessToken),
@@ -1606,7 +1624,7 @@ export const XingchiPlugin = async (input, options) => {
         // 会话过期：拿 refresh_token 换一张新的，再试一次。
         if (state.status === 401) {
           const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua)
-          if (!renewed) {
+          if (!renewed || renewed.dead) {
             return {
               outcome: "failed",
               message: "网页会话已过期，请重新登录（magpie plugin login xingchi）",
@@ -1677,21 +1695,56 @@ export const XingchiPlugin = async (input, options) => {
       },
       // magpie 自己的钩子：账号的会话快过期时由 magpie 调，续期后写回账号。
       // 面板令牌过期不影响网关请求，但签到要用，所以两者都要保住。
+      //
+      // 星驰的 refresh_token 是一次性轮换的，所以这里必须做三件事：
+      //   1) keepAlive:false —— 关闭 magpie 的后台静默续期。后台续期最危险：
+      //      它可能在保存失败（Windows 文件被占用、磁盘满）后进程重启，内存里
+      //      的 unsaved 缓存丢失，新令牌没了、旧令牌已消耗 → 账号永久死亡。
+      //      改为只在签到/查额度真正需要时按需续期，且续期后立刻自己写盘。
+      //   2) 续期成功后自己 persistPanelSession 一次（双保险），避免新令牌在
+      //      magpie 写回前丢失；
+      //   3) 服务端明确判死（REFRESH_TOKEN_INVALID）时抛 signIn:"expired"，
+      //      让 magpie 把账号标记为需要重新登录，而不是每天静默重试。
+      keepAlive: false,
       refreshLead: 5 * 60 * 1000,
       async refresh(auth) {
         const refreshToken = refreshTokenOf(auth)
-        if (!refreshToken) return {}
+        // 没有刷新令牌：这把账号本来就没法自动续期，标记失效，免得反复尝试。
+        if (!refreshToken) {
+          const err = new Error("没有网页会话令牌，无法自动续期，请重新登录")
+          err.signIn = "expired"
+          throw err
+        }
         const renewed = await refreshPanelSession(
           panelBase,
           refreshToken,
           pickUserAgent(null, userAgent),
         )
+        if (renewed?.dead) {
+          const err = new Error("网页会话已失效（刷新令牌被服务端拒绝），请重新登录")
+          err.signIn = "expired"
+          throw err
+        }
+        // 临时故障（网络、5xx）：不标记失效，返回空让 magpie 之后再试。
         if (!renewed) return {}
+        // 一次性轮换的令牌：续期成功后立刻自己写回一次（双保险，防 magpie
+        // 保存失败+进程重启导致新令牌丢失）。persistPanelSession 内部吞异常，
+        // 写盘失败不影响本次续期。
+        await persistPanelSession(input, auth, renewed)
+        // 返回给 magpie 的字段：顶层令牌 + 同步更新 metadata 里的副本。
+        // magpie 只合并返回对象里的字段（不碰没返回的 metadata），所以这里
+        // 必须显式带上 metadata，否则 metadata.refreshToken 会一直是旧值，
+        // 与顶层 refresh 不同步。
         return {
           access: apiKeyOf(auth),
           refresh: renewed.refreshToken,
           expires: renewed.expiresAt,
           panelToken: renewed.accessToken,
+          metadata: {
+            ...(auth?.metadata ?? {}),
+            panelToken: renewed.accessToken,
+            refreshToken: renewed.refreshToken,
+          },
         }
       },
       async loader(getAuth) {
