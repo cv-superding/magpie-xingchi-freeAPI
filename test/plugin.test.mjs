@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, readFile } from "node:fs/promises"
+import { mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { _internal, XingchiPlugin } from "../index.mjs"
@@ -781,6 +781,44 @@ test("tickLottery：消费增长但面板还没计入时，留重试", async () 
     const entry = gate["a@b.com"]
     expect(entry.retries).toBeGreaterThanOrEqual(1)
     expect(entry.spent).toBeUndefined()
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("tickLottery：已确认有剩余票时用 3 分钟短间隔清空，不卡 2 小时", async () => {
+  const original = globalThis.fetch
+  try {
+    const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
+    let draws = 0
+    let tickets = 3
+    globalThis.fetch = mockPanel(({ path }) => {
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: tickets, available_blind_boxes: 0 } })
+      if (path === "/lottery/draw") {
+        draws++
+        tickets--
+        return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: tickets } })
+      }
+      return Response.json({ code: 1 }, { status: 400 })
+    })
+    await XingchiPlugin({ directory: dir, client: {} }, {})
+    const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
+    const base = "https://api.xingchiapi.com"
+    const ua = "opencode/1.19.6"
+    // 首轮消费驱动：抽一次，剩 2 票
+    await tickLottery(null, auth, base, ua, 500)
+    expect(draws).toBe(1)
+    // 模拟时间流逝：把落盘的时间戳往前拨 4 分钟（>3 分钟待办间隔，但 <2 小时消费间隔）
+    const path = join(dir, "xingchi-lottery-gate.json")
+    const gate = JSON.parse(await readFile(path, "utf8"))
+    gate["a@b.com"].at = Date.now() - 4 * 60 * 1000
+    gate["a@b.com"].tickets = 2
+    await writeFile(path, JSON.stringify(gate))
+    // 清掉模块内缓存，强制从磁盘重读改过的时间戳
+    _internal.resetLotteryGateCache()
+    await tickLottery(null, auth, base, ua, 500)
+    // 有剩票 → 用 3 分钟间隔，4 分钟后应该已经清了一张
+    expect(draws).toBe(2)
   } finally {
     globalThis.fetch = original
   }

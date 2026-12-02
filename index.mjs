@@ -958,8 +958,8 @@ function classifyCheckin(status, amount) {
 // 单步：这一轮最多抽一次（或开一个盒），绝不连着发请求。
 //
 // 抽奖不是一次性抽完：真人不会同一秒连抽 N 次，面板的「最近战绩」一眼能看出异常。
-// 所以改成由 magpie 每 3 分钟轮询的 usage 钩子驱动，每次只做一个动作，
-// 3 分钟一次，节奏跟真人手动点差不多。间隔由调用方的落盘时间戳控制（见 lotteryGate）。
+// 所以改成由 usage 钩子驱动，每次只做一个动作，两次动作至少间隔 2 小时，
+// 不会同一秒连抽。间隔由调用方的落盘时间戳控制（见 lotteryGate）。
 //
 // 返回本次动作的结果（draws/boxes 是 0 或 1），失败不抛。
 async function stepLottery(panelBase, token, ua) {
@@ -1066,11 +1066,14 @@ function lotteryMessage(r) {
   return ""
 }
 
-// 抽奖节流：同一账号两次动作之间至少间隔 minGapMs（默认 3 分钟）。
+// 抽奖节流：同一账号两次动作之间至少间隔 minGapMs。
+//   - LOTTERY_MIN_GAP_MS：因「消费增长、可能有新机会」而抽时的间隔（2 小时）。
+//   - PENDING_MIN_GAP_MS：清已确认存在的剩余票/盒时的间隔（3 分钟，尽快清完）。
 // 时间戳落在 magpie 配置目录的一个小文件里，进程重启也记得上次抽到哪儿，
 // 不会因为重启就同一秒连抽。多账号按 accountKey 分开记。
 const LOTTERY_GATE_FILE = "xingchi-lottery-gate.json"
-const LOTTERY_MIN_GAP_MS = 3 * 60 * 1000
+const LOTTERY_MIN_GAP_MS = 2 * 60 * 60 * 1000
+const PENDING_MIN_GAP_MS = 3 * 60 * 1000
 let lotteryGateCache = null
 let lotteryGateWriting = null
 
@@ -1105,9 +1108,9 @@ async function readLotteryWindow(panelBase, token, ua) {
 // 钩子每次带着账号累计消费（spent），跟上次记下的值比较：
 //   - 没涨、也没有待抽/待开的次数 → 连抽奖接口都不碰，直接用缓存的状态卡片；
 //   - 涨了 → 可能有新机会，才查一次 /lottery 并抽一次；
-//   - 还有待抽次数（上次没抽完 / 抽到盲盒）→ 继续每 3 分钟抽一个直到清空。
+//   - 还有待抽次数（上次没抽完 / 抽到盲盒）→ 每次轮询最多清一个，直到清空。
 // 面板的「约 2 分钟后计入」意味着消费后立刻查可能还看不到新票，所以没抽到时
-// 留几次重试（每轮 3 分钟，最多 3 次），之后才推进 spent 不再追。
+// 留几次重试（每轮间隔 2 小时，最多 3 次），之后才推进 spent 不再追。
 //
 // 返回要挂到用量卡片的窗口，或 null。
 async function tickLottery(input, auth, panelBase, ua, spent) {
@@ -1142,8 +1145,10 @@ async function tickLottery(input, auth, panelBase, ua, spent) {
     }
     return win ?? entry.window ?? null
   }
-  // 有原因要动，但还在 3 分钟冷却内：先不动作，等下一轮。
-  if (now - lastAt < LOTTERY_MIN_GAP_MS) return entry.window ?? null
+  // 有原因要动。已确认存在的剩余票/盒是「待办」——尽快清掉，别拖到周一清零；
+  // 只是「消费涨了可能有新机会」才用 2 小时长间隔，避免频繁碰面板。
+  const gap = hasPending ? PENDING_MIN_GAP_MS : LOTTERY_MIN_GAP_MS
+  if (now - lastAt < gap) return entry.window ?? null
 
   let step
   try {
@@ -1175,9 +1180,10 @@ async function tickLottery(input, auth, panelBase, ua, spent) {
   entry.tickets = leftTickets
   entry.boxes = leftBoxes
 
-  // 有新消费但没抽到任何东西、也没剩余次数：可能是面板还没计入（约 2 分钟延迟）。
-  // 留几次重试，最多 3 次；用完就把 spent 推进，不再追这笔消费。
-  if (spentGrew && !acted && leftTickets === 0 && leftBoxes === 0 && retries < 3) {
+  // 有新消费但没抽到任何东西、也没剩余次数：多半是这笔消费不计入抽奖
+  // （面板按「本周实际扣除的余额」统计，订阅计费不计入），也可能面板还没计入。
+  // 2 小时间隔下延迟早不是问题，最多再给一轮确认（共 2 次），之后推进 spent 不再追。
+  if (spentGrew && !acted && leftTickets === 0 && leftBoxes === 0 && retries < 1) {
     entry.retries = retries + 1
   } else {
     entry.retries = 0
@@ -1209,6 +1215,12 @@ function lotteryGatePath() {
 
 // 缓存绑定到它来自的路径：换目录（不同 magpie 实例/测试）时重新读，避免串味。
 let lotteryGateCachePath = null
+
+// 清掉内存缓存，强制下次从磁盘重读（测试用；运行期不需要）。
+function resetLotteryGateCache() {
+  lotteryGateCache = null
+  lotteryGateCachePath = null
+}
 
 async function readLotteryGate() {
   const path = lotteryGatePath()
@@ -1675,6 +1687,7 @@ export const _internal = {
   lotteryMessage,
   tickLottery,
   readLotteryWindow,
+  resetLotteryGateCache,
   extractList,
   parseTokenInput,
   apiKeyOf,
@@ -1959,7 +1972,7 @@ export const XingchiPlugin = async (input, options) => {
           windows.push(...await readPanelUsageWindows(input, auth, panelBase, ua))
 
           // 转盘抽奖：只在账号累计消费比上次多（有新额度被消耗、可能产生新机会）
-          // 时才去抽一次；没消费就完全不碰抽奖接口。3 分钟最小间隔兜底，
+          // 时才去抽一次；没消费就完全不碰抽奖接口。2 小时最小间隔兜底，
           // 失败绝不影响额度展示。
           try {
             const lotWin = await tickLottery(input, auth, panelBase, ua, spent)
@@ -2088,7 +2101,7 @@ export const XingchiPlugin = async (input, options) => {
         const { result } = await runCheckin()
         // 抽奖不在这里做：签到一天只跑一次，而机会是持续消耗产生的，
         // 放在这里会一次连抽 N 次（面板战绩一眼看出异常）。改由 usage 钩子
-        // 每 3 分钟驱动一次、每次只抽一次（见 stepLottery / lotteryGate）。
+        // 每次只抽一次（见 stepLottery / lotteryGate）。
         return result
       },
       // magpie 自己的钩子：账号的会话快过期时由 magpie 调，续期后写回账号。
