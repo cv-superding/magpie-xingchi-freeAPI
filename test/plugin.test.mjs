@@ -1556,6 +1556,46 @@ test("usage 钩子认旧版 quota 格式：给出已用/总量的额度窗口", 
   }
 })
 
+test("usage：账号 key 所在分组被删时，换用可用分组的 key 读额度", async () => {
+  const original = globalThis.fetch
+  try {
+    const seenAuth = []
+    globalThis.fetch = async (url, init) => {
+      const u = String(url)
+      if (u.includes("/groups/available")) {
+        return new Response(JSON.stringify({ code: 0, data: [
+          { id: 3, name: "GPT公益", rate_multiplier: 0.5 },
+          { id: 4, name: "Astra", rate_multiplier: 1 },
+        ] }), { status: 200 })
+      }
+      if (u.endsWith("/v1/usage")) {
+        const auth = String(init?.headers?.authorization ?? "")
+        seenAuth.push(auth)
+        // 死分组的 key 一律 403 GROUP_DELETED
+        if (auth.includes("sk-g6-dead")) {
+          return new Response(JSON.stringify({ code: "GROUP_DELETED", message: "API Key 所属分组已删除" }), { status: 403 })
+        }
+        return new Response(JSON.stringify({ balance: 669.67, remaining: 669.67, unit: "USD" }), { status: 200 })
+      }
+      // 面板 checkin/profile/lottery 一律当没开
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 })
+    }
+    const plugin = await XingchiPlugin({ client: { auth: { set: async () => {} } } }, {})
+    const usage = await plugin.auth.usage(async () => ({
+      type: "api",
+      key: "sk-g6-dead",
+      metadata: { accessToken: "jwt", primaryGroup: 6, groupKeys: { 3: "sk-g3", 4: "sk-g4", 6: "sk-g6-dead" } },
+    }))
+    // 第一次用死 key → 403，换 sk-g3 重试成功
+    expect(seenAuth[0]).toContain("sk-g6-dead")
+    expect(seenAuth.some((a) => a.includes("sk-g3"))).toBe(true)
+    expect(usage.error).toBeUndefined()
+    expect(usage.balance).toBe("669.67 USD")
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
 test("checkin 钩子回报下次可领时间", async () => {
   const original = globalThis.fetch
   try {
@@ -1723,6 +1763,53 @@ test("groupKeysOf 兼容旧的数组格式（取第一把）", () => {
   const out = groupKeysOf(auth)
   expect(out["3"]).toBe("sk-one")
   expect(out["4"]).toBe("a")
+})
+
+test("primaryGroup 指向已删除分组时，models 自动重选可用分组", async () => {
+  const original = globalThis.fetch
+  try {
+    let saved = null
+    globalThis.fetch = async (url, init) => {
+      const u = String(url)
+      if (u.includes("/groups/available")) {
+        // 分组 6 已被删除，只剩 3、4
+        return new Response(JSON.stringify({ code: 0, data: [
+          { id: 3, name: "GPT公益", rate_multiplier: 0.5 },
+          { id: 4, name: "Astra", rate_multiplier: 1 },
+        ] }), { status: 200 })
+      }
+      if (u.includes("/keys")) {
+        return new Response(JSON.stringify({ code: 0, data: {
+          items: [
+            { id: 1, name: "g3", status: "active", group_id: 3, key: "sk-g3" },
+            { id: 2, name: "g4", status: "active", group_id: 4, key: "sk-g4" },
+          ],
+          page: 1, page_size: 100, total: 2, pages: 1,
+        } }), { status: 200 })
+      }
+      if (u.endsWith("/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "gpt-6.1-sol", display_name: "GPT-6.1 Sol" }] }), { status: 200 })
+      }
+      return new Response("{}", { status: 200 })
+    }
+    const plugin = await XingchiPlugin({ client: { auth: { set: async (arg) => { saved = arg } } } }, {})
+    const models = await plugin.provider.models(
+      { models: {} },
+      { auth: {
+        type: "api",
+        key: "sk-g6-dead", // 账号自己的 key 挂在已删除的分组 6 上
+        metadata: { accessToken: "jwt", primaryGroup: 6, groupKeys: { 3: "sk-g3", 4: "sk-g4", 6: "sk-g6-dead" } },
+      } },
+    )
+    const ids = Object.keys(models)
+    // 主分组应该是重选出来的（3 或 4），不能再有死分组 6
+    expect(ids).toContain("gpt-6.1-sol") // 主分组无标记
+    // 写回账号的 primaryGroup 不能再是 6
+    expect(saved?.body?.metadata?.primaryGroup).not.toBe(6)
+    expect([3, 4]).toContain(saved?.body?.metadata?.primaryGroup)
+  } finally {
+    globalThis.fetch = original
+  }
 })
 
 test("模型清单合并全部分组，名字后面带倍率", async () => {

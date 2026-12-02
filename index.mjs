@@ -810,6 +810,32 @@ async function saveGroupKeys(input, auth, groupKeys, primary) {
   }
 }
 
+// 分组被站点删除后的自愈：拿到该账号任意一把「分组仍存在」的 key。
+//
+// 账号自己的 key（access）或 primaryGroup 那把可能挂在已被删除的分组上，
+// 上游会返回 403 GROUP_DELETED。这里重新拉一次可用分组，从账号记着的
+// groupKeys 里挑一把所属分组仍存在的，返回它；找不到就返回空串。
+// 顺带把 primaryGroup 修正成新分组并写回账号（尽力而为，失败不影响本次请求）。
+async function healGroupCredential(panelBase, input, auth, ua) {
+  const token = String(panelTokenOf(auth) ?? "").trim()
+  if (!token) return ""
+  const gk = groupKeysOf(auth)
+  const groups = await listGroups(panelBase, token, ua)
+  const alive = groups.filter((g) => gk[String(g.id)])
+  if (!alive.length) return ""
+  const pick = alive[0]
+  // 修正 primaryGroup，避免下次又拿死分组的 key。
+  const savedPrimary = Number(auth?.metadata?.primaryGroup ?? 0)
+  if (savedPrimary !== pick.id) {
+    try {
+      await saveGroupKeys(input, auth, gk, pick.id)
+    } catch {
+      // 写不进去也不影响这次请求
+    }
+  }
+  return gk[String(pick.id)] ?? ""
+}
+
 // 请求体里的模型名，带分组标记时一并给出
 function modelInBody(text) {
   try {
@@ -1871,11 +1897,33 @@ export const XingchiPlugin = async (input, options) => {
         const key = apiKeyOf(auth)
         if (!key) return { error: "没有登录", windows: [] }
         const ua = uaForAccount(auth, userAgent)
-        try {
-          const res = await fetch(`${baseUrl}/usage`, {
-            headers: { authorization: `Bearer ${key}`, "user-agent": ua },
+
+        // 账号自己的 key 可能挂在已被删除的分组上（GROUP_DELETED）。有面板会话时，
+        // 换用该账号任意一把「分组仍存在」的 key 来读额度，否则卡片永远 403。
+        const fetchUsage = async (credential) =>
+          fetch(`${baseUrl}/usage`, {
+            headers: { authorization: `Bearer ${credential}`, "user-agent": ua },
             signal: AbortSignal.timeout(15000),
           })
+
+        try {
+          let res = await fetchUsage(key)
+          // 403 且是分组删除：挑一把可用分组的 key 重试（只试一次）。
+          if (res.status === 403) {
+            const peek = await res.clone().text().catch(() => "")
+            if (peek.includes("GROUP_DELETED")) {
+              const token = String(panelTokenOf(auth) ?? "").trim()
+              if (token) {
+                const gk = groupKeysOf(auth)
+                const groups = await listGroups(panelBase, token, ua)
+                const alive = groups.find((g) => gk[String(g.id)])
+                if (alive) {
+                  const retry = await fetchUsage(gk[String(alive.id)])
+                  if (retry.ok) res = retry
+                }
+              }
+            }
+          }
           if (!res.ok) return { error: `星驰 answered ${res.status}`, windows: [] }
           const u = await res.json()
 
@@ -2249,6 +2297,7 @@ export const XingchiPlugin = async (input, options) => {
             if (!claudeRequest) headers.set("user-agent", uaForAccount(auth, userAgent, headers.get("user-agent")))
 
             let uaRetried = false
+            let groupHealed = false
             let turnRetried = false
             let toolChoiceRetried = false
             let claudeRetries = 0
@@ -2285,12 +2334,16 @@ export const XingchiPlugin = async (input, options) => {
               }
               const canFallbackUa = !claudeRequest && fetched.status === 403 && replayable && !uaRetried &&
                 headers.get("user-agent") !== DEFAULT_UA
-              const inspected = scope || canFallbackUa ? await inspectStreamTurnLimit(fetched,
-                (_limit, feedback) => rememberFeedback(feedback), { peek: (historyPacking && !turnRetried && canPack) || canFallbackUa })
+              // 403 且分组已删除：账号/主分组那把 key 挂在了被删的分组上。
+              // 换用该账号任意一把「分组仍存在」的 key 重试一次（仅一次）。
+              const canHealGroup = fetched.status === 403 && replayable && !groupHealed
+              const inspected = scope || canFallbackUa || canHealGroup ? await inspectStreamTurnLimit(fetched,
+                (_limit, feedback) => rememberFeedback(feedback), { peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || canHealGroup })
                 : { response: fetched }
               const res = inspected.response
               let feedback = inspected.feedback
               let clientNotAllowed = inspected.errorCode === "client_not_allowed"
+              let groupDeleted = false
               let outputStarted = false
               if (replayable && feedback === undefined &&
                   !res.headers.get("content-type")?.includes("text/event-stream") &&
@@ -2298,11 +2351,21 @@ export const XingchiPlugin = async (input, options) => {
                 const peek = await res.clone().text()
                 // 两种网关拒绝各重试一次；不重试配额、网络或普通上游失败。
                 clientNotAllowed ||= peek.includes("client_not_allowed")
+                groupDeleted = peek.includes("GROUP_DELETED")
                 let error
                 try { error = JSON.parse(peek) } catch {}
                 if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
                 const output = error?.response?.output ?? error?.output
                 outputStarted = Array.isArray(output) && output.length > 0
+              }
+              if (canHealGroup && groupDeleted && !outputStarted) {
+                const healed = await healGroupCredential(panelBase, input, auth, uaForAccount(auth, userAgent))
+                if (healed) {
+                  groupHealed = true
+                  headers.set("authorization", `Bearer ${healed}`)
+                  if (res.body) await res.body.cancel().catch(() => {})
+                  continue
+                }
               }
               if (canFallbackUa && clientNotAllowed && !outputStarted) {
                 uaRetried = true
@@ -2387,7 +2450,12 @@ export const XingchiPlugin = async (input, options) => {
             const { groups, groupKeys, keyGroups } = await collectGroupKeys(panelBase, token, ua, key)
             if (groups.length && Object.keys(groupKeys).length) {
               const savedPrimary = Number(auth?.metadata?.primaryGroup ?? 0)
-              const primary = savedPrimary && (!groupKeys[savedPrimary] || groupKeys[savedPrimary] === key)
+              // 只有该分组仍在「面板可用分组」里时才沿用 savedPrimary。
+              // 分组被站点删除后它就不在 groups 里了——以前这里用
+              // `!groupKeys[savedPrimary]` 当作「沿用」的条件，结果死分组被永久
+              // 保留，账号一直 403 GROUP_DELETED。现在改成：分组不在了就重选。
+              const savedStillExists = savedPrimary > 0 && groups.some((g) => g.id === savedPrimary)
+              const primary = savedStillExists
                 ? savedPrimary
                 : keyGroups[key] ?? groups[0]?.id ?? 0
               // 先把分组本身放进缓存并落盘：没有面板会话的账号只等这一份。
