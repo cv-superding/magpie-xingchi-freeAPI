@@ -271,11 +271,17 @@ function accountVariant(auth) {
 // 可用于错开的 UA 预设（实测都能过网关）。按账号派生序号取，避免所有账号同一个 UA。
 const SPREAD_UA_KEYS = ["opencode", "claude", "cline", "cursor", "omp", "pi", "kilo", "roo"]
 
-// 给某个账号选一个稳定的 UA。options.userAgent 显式指定时优先（用户可强制）。
-// 不指定时：按账号派生序号从 SPREAD_UA_KEYS 里挑。UA 与指纹用不同的盐派生，
-// 避免"UA 撞了指纹也撞"的关联。
-function uaForAccount(auth, override) {
+// 选 UA，三档优先级（与上游一致，只是兜底按账号错开）：
+//   1) options.userAgent 显式指定 → 用它（用户强制）。
+//   2) 调用方 agent 的真实 UA 在网关白名单内 → 原样保留（不同 agent 各用自己的 UA）。
+//   3) 都不满足（不支持的 agent / 插件自己的面板调用）→ 兜底。
+//      兜底不再固定 opencode，而是按账号稳定挑一个（不同账号不同），
+//      降低多账号被按"同一客户端"关联的风险。同一账号每次都得到同一套值。
+// current 传调用方原始 UA（拿不到时传 null）；UA 与指纹用不同盐派生，互不相关。
+function uaForAccount(auth, override, current) {
   if (override && uaToken(override)) return override
+  const token = uaToken(current)
+  if (token && ALLOWED_UA_TOKENS.has(token)) return current
   const v = variantOf("ua:" + accountKeyOf(auth))
   return UA_PRESETS[SPREAD_UA_KEYS[v % SPREAD_UA_KEYS.length]] ?? DEFAULT_UA
 }
@@ -1091,7 +1097,7 @@ function setToolSupport(entry, supported) {
 //
 // 返回 true / false；探测本身失败（限流、模型已不在池子里、网络问题）返回 null，
 // 表示"这次没测出来"，调用方应保留原值而不是当成 false。
-async function probeToolSupport(baseUrl, key, model, ua) {
+async function probeToolSupport(baseUrl, key, model, ua, variant = 0) {
   try {
     const claude = isClaudeModel(model)
     const headers = {
@@ -1099,8 +1105,8 @@ async function probeToolSupport(baseUrl, key, model, ua) {
       "content-type": "application/json",
       "user-agent": ua,
     }
-    // 指纹变体跟着该账号的 UA 走，保持探测与真实请求的指纹一致。
-    if (claude) Object.assign(headers, claudeFingerprintHeaders(variantOf(String(ua ?? ""))))
+    // 指纹变体跟着账号走，保持探测与真实请求的指纹一致。
+    if (claude) Object.assign(headers, claudeFingerprintHeaders(variant))
     const res = await fetch(`${baseUrl}/responses`, {
       method: "POST",
       headers,
@@ -1811,12 +1817,13 @@ export const XingchiPlugin = async (input, options) => {
         return {
           baseURL: baseUrl,
           apiKey: key,
-          headers: { "User-Agent": uaForAccount(auth, userAgent) },
+          // 不在这里预设 User-Agent：留空让 fetch 读到调用方 agent 的真实 UA，
+          // 才能区分「白名单 agent 原样保留」和「不支持的 agent 按账号兜底」。
           // 请求先过进程内并发闸：同一账号同时最多 activeLimit 个在途，
           // 其余按到达顺序排队。返回的响应体读完或取消时才释放槽位，
           // 这样流式请求不会提前让出并发名额。
           async fetch(input, init) {
-            const headers = new Headers(init?.headers)
+            const headers = new Headers(init?.headers ?? input?.headers)
             if (!headers.get("authorization")) headers.set("authorization", `Bearer ${key}`)
 
             let body = init?.body
@@ -1888,9 +1895,10 @@ export const XingchiPlugin = async (input, options) => {
               body = encode(serialized)
               replayable = true
             }
-            // 普通 Responses 走该账号派生的 UA（不同账号不同，降低关联）；
+            // 普通 Responses：调用方 agent 的 UA 在网关白名单内就原样保留（各 agent 各用
+            // 自己的 UA）；不支持的 agent 才兜底，且兜底按账号错开（不同账号不同）。
             // Claude 请求保留调用方真实客户端 UA（上游实测 Claude 只看系统提示身份）。
-            if (!claudeRequest) headers.set("user-agent", uaForAccount(auth, userAgent))
+            if (!claudeRequest) headers.set("user-agent", uaForAccount(auth, userAgent, headers.get("user-agent")))
 
             let uaRetried = false
             let turnRetried = false
@@ -2104,7 +2112,7 @@ export const XingchiPlugin = async (input, options) => {
                 const value =
                   cached !== undefined
                     ? cached
-                    : await probeToolSupport(baseUrl, pkey, id, ua)
+                    : await probeToolSupport(baseUrl, pkey, id, ua, accountVariant(auth))
                 if (value === null) return
                 if (cached === undefined) rememberProbe(baseUrl, pkey, id, value)
                 setToolSupport(entry, value)
@@ -2173,7 +2181,7 @@ export const XingchiPlugin = async (input, options) => {
             setToolSupport(out[id], cached)
             return
           }
-          const probed = await probeToolSupport(baseUrl, key, id, ua)
+          const probed = await probeToolSupport(baseUrl, key, id, ua, accountVariant(auth))
           if (probed === null) return
           rememberProbe(baseUrl, key, id, probed)
           setToolSupport(out[id], probed)

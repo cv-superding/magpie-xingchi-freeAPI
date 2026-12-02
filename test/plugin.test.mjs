@@ -242,23 +242,33 @@ test("variantOf 对同一输入稳定，对不同输入分散", () => {
   expect(slots.size).toBeGreaterThanOrEqual(3)
 })
 
-test("uaForAccount 按账号稳定分配 UA，显式覆盖优先", () => {
-  const { uaForAccount } = _internal
+test("uaForAccount 三档优先级：override > 白名单真实 UA > 按账号兜底", () => {
+  const { uaForAccount, DEFAULT_UA } = _internal
   const a = { accountId: "2943629243@qq.com" }
-  expect(uaForAccount(a)).toBe(uaForAccount({ accountId: "2943629243@qq.com" }))
-  expect(uaForAccount(a, "omp/18.22.2")).toBe("omp/18.22.2")
-  // 没有斜杠的字符串不是合法 UA，覆盖被忽略，回落到按账号派生。
-  expect(uaForAccount(a, "not-a-ua")).toBe(uaForAccount(a))
+  // 1) 显式 override 最高优先，即使同时传了白名单 current。
+  expect(uaForAccount(a, "omp/18.22.2", "Cline/3.1.0")).toBe("omp/18.22.2")
+  // 2) 白名单内 agent 的真实 UA 原样保留（不同 agent 各用自己的 UA）。
+  expect(uaForAccount(a, null, "Cline/3.1.0")).toBe("Cline/3.1.0")
+  expect(uaForAccount(a, null, "cursor/1.2.3")).toBe("cursor/1.2.3")
+  // 3) 不支持的 agent 兜底，且按账号稳定（同一账号每次相同）。
+  const fallback = uaForAccount(a, null, "Bun/1.4.2")
+  expect(fallback).toBe(uaForAccount(a, null, "Bun/1.4.2"))
+  expect(fallback).not.toBe("Bun/1.4.2")
+  // 没有斜杠的字符串不是合法 UA，也走兜底。
+  expect(uaForAccount(a, "not-a-ua")).toBe(fallback)
+  // 兜底值来自 UA_PRESETS（不会返回空）。
+  expect(typeof DEFAULT_UA).toBe("string")
 })
 
-test("多账号的 UA 与指纹互不相同（账号隔离）", () => {
+test("多账号的兜底 UA 与指纹互不相同（账号隔离）", () => {
   const { uaForAccount, accountVariant, claudeFingerprintHeaders } = _internal
   const accts = [
     { accountId: "2943629243@qq.com" },
     { accountId: "davidciwu33@gmail.com" },
     { accountId: "158952524" },
   ]
-  const uas = new Set(accts.map((a) => uaForAccount(a)))
+  // 不支持的 agent（current 不在白名单）时，各账号兜底到的 UA 应不同。
+  const uas = new Set(accts.map((a) => uaForAccount(a, null, "Bun/1.4.2")))
   const fps = new Set(
     accts.map((a) => {
       const h = claudeFingerprintHeaders(accountVariant(a))
@@ -1634,6 +1644,48 @@ test("同名模型按各分组的 key 分别探测并缓存工具能力", async 
       "Bearer sk-test-group-tools-31",
       "Bearer sk-test-group-tools-32",
     ])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("loader 保留白名单 agent 的真实 UA，不支持的 agent 按账号兜底", async () => {
+  const original = globalThis.fetch
+  try {
+    const seenUas = []
+    globalThis.fetch = async (input, init) => {
+      const h = new Headers(init?.headers)
+      seenUas.push(h.get("user-agent"))
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    const plugin = await XingchiPlugin({ client: {} }, {})
+    const auth = { type: "api", key: "sk-ua", accountId: "2943629243@qq.com" }
+    const loader = await plugin.auth.loader(async () => auth)
+
+    // 白名单 agent：原样保留（不按账号改写）。
+    await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": "Cline/3.1.0" },
+      body: JSON.stringify({ model: "gpt-6.1-sol", input: "hi" }),
+    })
+    expect(seenUas[0]).toBe("Cline/3.1.0")
+
+    // 不支持的 agent：兜底成按账号派生的 UA（不是 Bun，也不是调用方原值）。
+    await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": "Bun/1.4.2" },
+      body: JSON.stringify({ model: "gpt-6.1-sol", input: "hi" }),
+    })
+    expect(seenUas[1]).not.toBe("Bun/1.4.2")
+    expect(seenUas[1]).toBe(_internal.uaForAccount(auth, null, "Bun/1.4.2"))
+
+    // 没带 UA：也兜底，且同一账号稳定。
+    await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.1-sol", input: "hi" }),
+    })
+    expect(seenUas[2]).toBe(seenUas[1])
   } finally {
     globalThis.fetch = original
   }
