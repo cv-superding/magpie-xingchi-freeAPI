@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtemp } from "node:fs/promises"
+import { mkdtemp, readFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { _internal, XingchiPlugin } from "../index.mjs"
@@ -676,7 +676,7 @@ test("stepLottery：daily_limit 到达后不抽", async () => {
   }
 })
 
-test("tickLottery：3 分钟内不抽，只读状态", async () => {
+test("tickLottery：没有新消费时只读状态，绝不抽奖", async () => {
   const original = globalThis.fetch
   try {
     const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
@@ -686,43 +686,101 @@ test("tickLottery：3 分钟内不抽，只读状态", async () => {
       if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 2, available_blind_boxes: 1, total_tickets: 5 } })
       return Response.json({ code: 1, message: "不该有动作 " + path }, { status: 400 })
     })
-    // 先跑一次（首轮无时间戳 → 会动作），再立刻跑第二次（应在冷却内）。
-    const plugin = await XingchiPlugin({ directory: dir, client: {} }, {})
+    await XingchiPlugin({ directory: dir, client: {} }, {})
     const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
     const base = "https://api.xingchiapi.com"
     const ua = "opencode/1.19.6"
-    // 首轮：没有时间戳，会抽一次
-    await tickLottery(null, auth, base, ua)
-    const actionCount = paths.filter((p) => p === "/lottery/draw" || p === "/lottery/blind-box/open").length
-    expect(actionCount).toBeGreaterThan(0)
-    // 第二轮：冷却内，不能再有动作
-    const before = paths.length
-    const win = await tickLottery(null, auth, base, ua)
-    const after = paths.slice(before)
-    expect(after.some((p) => p === "/lottery/draw" || p === "/lottery/blind-box/open")).toBe(false)
+    // 消费没变（没传消费 → 视为"没有新消费"）：最多读一次状态卡片，绝不发抽奖动作。
+    const win = await tickLottery(null, auth, base, ua, undefined)
+    expect(paths).not.toContain("/lottery/draw")
+    expect(paths).not.toContain("/lottery/blind-box/open")
     expect(win?.name).toBe("转盘抽奖")
+    // 第二次：卡片有缓存，连 /lottery 都不再读了。
+    const before = paths.length
+    await tickLottery(null, auth, base, ua, undefined)
+    expect(paths.length).toBe(before)
   } finally {
     globalThis.fetch = original
   }
 })
 
-test("tickLottery：不同账号各自节流互不影响", async () => {
+test("tickLottery：消费增长才抽一次，之后没涨不再抽", async () => {
+  const original = globalThis.fetch
+  try {
+    const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
+    let draws = 0
+    const paths = []
+    globalThis.fetch = mockPanel(({ path }) => {
+      paths.push(path)
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 3, available_blind_boxes: 0, total_tickets: 5 } })
+      if (path === "/lottery/draw") {
+        draws++
+        return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: 2, available_blind_boxes: 0 } })
+      }
+      return Response.json({ code: 1 }, { status: 400 })
+    })
+    await XingchiPlugin({ directory: dir, client: {} }, {})
+    const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
+    const base = "https://api.xingchiapi.com"
+    const ua = "opencode/1.19.6"
+    // 首次：消费 500 → 抽一次（stepLottery 一次只抽一个，且返回 ticketsLeft=2 有剩票）
+    await tickLottery(null, auth, base, ua, 500)
+    expect(draws).toBe(1)
+    // 消费没变：不会因为"还剩 2 张票"就继续抽吗？——有剩票时会继续清，但冷却内不动作。
+    const before = paths.length
+    await tickLottery(null, auth, base, ua, 500)
+    // 冷却内（<3 分钟）不发动作
+    expect(paths.slice(before).some((p) => p === "/lottery/draw")).toBe(false)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("tickLottery：不同账号各自独立判断消费与节流", async () => {
   const original = globalThis.fetch
   try {
     const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
     let draws = 0
     globalThis.fetch = mockPanel(({ path }) => {
       if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 5, available_blind_boxes: 0 } })
-      if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: 4 } }) }
+      if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: 0 } }) }
       return Response.json({ code: 1 }, { status: 400 })
     })
     await XingchiPlugin({ directory: dir, client: {} }, {})
     const base = "https://api.xingchiapi.com"
     const ua = "opencode/1.19.6"
-    await tickLottery(null, { type: "api", key: "k1", accountId: "a@b.com", metadata: { panelToken: "t" } }, base, ua)
-    await tickLottery(null, { type: "api", key: "k2", accountId: "c@d.com", metadata: { panelToken: "t" } }, base, ua)
-    // 两个不同账号各自首轮都该抽一次
+    await tickLottery(null, { type: "api", key: "k1", accountId: "a@b.com", metadata: { panelToken: "t" } }, base, ua, 500)
+    await tickLottery(null, { type: "api", key: "k2", accountId: "c@d.com", metadata: { panelToken: "t" } }, base, ua, 500)
+    // 两个不同账号各自都该抽一次
     expect(draws).toBe(2)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("tickLottery：消费增长但面板还没计入时，留重试", async () => {
+  const original = globalThis.fetch
+  try {
+    const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
+    let draws = 0
+    let tickets = 0 // 面板暂时还没发新票
+    globalThis.fetch = mockPanel(({ path }) => {
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: tickets, available_blind_boxes: 0 } })
+      if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: 0 } }) }
+      return Response.json({ code: 1 }, { status: 400 })
+    })
+    await XingchiPlugin({ directory: dir, client: {} }, {})
+    const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
+    const base = "https://api.xingchiapi.com"
+    const ua = "opencode/1.19.6"
+    await tickLottery(null, auth, base, ua, 500)
+    // 没票 → 没抽，但这次消费还没被"确认"，下轮应继续尝试（不是一次性推进 spent）
+    expect(draws).toBe(0)
+    // 直接读落盘的 gate，确认 spent 没被推进（留着重试）
+    const gate = JSON.parse(await readFile(join(dir, "xingchi-lottery-gate.json"), "utf8"))
+    const entry = gate["a@b.com"]
+    expect(entry.retries).toBeGreaterThanOrEqual(1)
+    expect(entry.spent).toBeUndefined()
   } finally {
     globalThis.fetch = original
   }
