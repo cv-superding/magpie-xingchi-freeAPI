@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test"
+import { mkdtemp } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { _internal, XingchiPlugin } from "../index.mjs"
 import {
@@ -527,8 +529,11 @@ test("签到状态分类：未开启 / 已签 / 可签", () => {
 })
 
 // ---- 转盘抽奖 + 盲盒 ---------------------------------------------------
+//
+// 抽奖由 usage 钩子（magpie 每 3 分钟轮询）驱动，每次只做一个动作，
+// 间隔由落盘时间戳控制。签到本身不再抽奖。
 
-const { drainLottery, lotteryMessage } = _internal
+const { stepLottery, lotteryMessage, tickLottery } = _internal
 
 function mockPanel(handler) {
   return async (url, init) => {
@@ -539,53 +544,76 @@ function mockPanel(handler) {
   }
 }
 
-test("drainLottery：抽完转盘再开盒，累计余额与专属额度", async () => {
+test("stepLottery：有盒先开盒，一次只开一个", async () => {
   const original = globalThis.fetch
   try {
-    let tickets = 2
-    let boxes = 1
+    let boxes = 2
     let draws = 0
-    const opened = []
-    globalThis.fetch = mockPanel(({ path, method }) => {
-      if (path === "/lottery" && method === "GET") {
-        return Response.json({ code: 0, data: { enabled: true, available_tickets: tickets, available_blind_boxes: boxes, daily_limit: 0, draws_today: 0 } })
-      }
-      if (path === "/lottery/draw") {
-        draws++
-        const prize = draws === 1 ? { prize_kind: "balance", prize_amount: 20 } : { prize_kind: "blind_box", prize_amount: 0 }
-        tickets = Math.max(0, tickets - 1)
-        if (draws === 2) boxes += 1 // 抽到盲盒次数+1
-        return Response.json({ code: 0, data: { ...prize, available_tickets: tickets, available_blind_boxes: boxes, draws_today: draws } })
-      }
-      if (path === "/lottery/blind-box" && method === "GET") {
-        return Response.json({ code: 0, data: { enabled: true, available: boxes } })
-      }
+    const hits = []
+    globalThis.fetch = mockPanel(({ path }) => {
+      hits.push(path)
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 5, available_blind_boxes: boxes } })
+      if (path === "/lottery/blind-box") return Response.json({ code: 0, data: { enabled: true, available: boxes } })
       if (path === "/lottery/blind-box/open") {
-        opened.push(1)
-        boxes = Math.max(0, boxes - 1)
-        return Response.json({ code: 0, data: { prize_kind: opened.length === 1 ? "balance" : "dedicated", prize_amount: 500, available: boxes } })
+        boxes--
+        return Response.json({ code: 0, data: { prize_kind: "dedicated", prize_amount: 500, available: boxes } })
       }
-      return Response.json({ code: 1, message: "unexpected " + path }, { status: 400 })
+      if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: {} }) }
+      return Response.json({ code: 1 }, { status: 400 })
     })
-
-    const r = await drainLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
-    expect(r.draws).toBe(2)
-    expect(r.balance).toBe(20)
-    expect(r.blindTickets).toBe(1)
-    expect(r.boxes).toBe(2)
-    expect(r.boxBalance).toBe(500)
+    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
+    expect(r.action).toBe("box")
     expect(r.boxDedicated).toBe(500)
-    expect(r.errors).toEqual([])
-
-    const msg = lotteryMessage(r)
-    expect(msg).toContain("转盘抽 2 次")
-    expect(msg).toContain("开盲盒 2 个")
+    expect(r.boxesLeft).toBe(1)
+    expect(draws).toBe(0) // 这轮没抽转盘
+    expect(hits.filter((p) => p === "/lottery/blind-box/open").length).toBe(1) // 只开一个
   } finally {
     globalThis.fetch = original
   }
 })
 
-test("drainLottery：没有次数时不发抽奖请求", async () => {
+test("stepLottery：没盒时抽一次转盘", async () => {
+  const original = globalThis.fetch
+  try {
+    let draws = 0
+    globalThis.fetch = mockPanel(({ path }) => {
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 3, available_blind_boxes: 0 } })
+      if (path === "/lottery/draw") {
+        draws++
+        return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 100, available_tickets: 2, available_blind_boxes: 0 } })
+      }
+      return Response.json({ code: 1 }, { status: 400 })
+    })
+    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
+    expect(r.action).toBe("draw")
+    expect(r.balance).toBe(100)
+    expect(r.ticketsLeft).toBe(2)
+    expect(draws).toBe(1) // 一次只抽一个
+    expect(lotteryMessage(r)).toContain("100")
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("stepLottery：抽到盲盒次数+1", async () => {
+  const original = globalThis.fetch
+  try {
+    globalThis.fetch = mockPanel(({ path }) => {
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 1, available_blind_boxes: 0 } })
+      if (path === "/lottery/draw") return Response.json({ code: 0, data: { prize_kind: "blind_box", prize_amount: 0, available_tickets: 0, available_blind_boxes: 1 } })
+      return Response.json({ code: 1 }, { status: 400 })
+    })
+    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
+    expect(r.action).toBe("draw")
+    expect(r.blindTicket).toBe(1)
+    expect(r.boxesLeft).toBe(1)
+    expect(lotteryMessage(r)).toContain("盲盒")
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("stepLottery：没有次数时不发任何动作请求", async () => {
   const original = globalThis.fetch
   try {
     const hits = []
@@ -593,9 +621,8 @@ test("drainLottery：没有次数时不发抽奖请求", async () => {
       hits.push(path)
       return Response.json({ code: 0, data: { enabled: true, available_tickets: 0, available_blind_boxes: 0 } })
     })
-    const r = await drainLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
-    expect(r.draws).toBe(0)
-    expect(r.boxes).toBe(0)
+    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
+    expect(r.action).toBe("")
     expect(hits).toEqual(["/lottery"])
     expect(lotteryMessage(r)).toBe("")
   } finally {
@@ -603,56 +630,105 @@ test("drainLottery：没有次数时不发抽奖请求", async () => {
   }
 })
 
-test("drainLottery：活动未开启时直接返回 enabled=false", async () => {
+test("stepLottery：活动未开启返回 enabled=false", async () => {
   const original = globalThis.fetch
   try {
     globalThis.fetch = mockPanel(() => Response.json({ code: 0, data: { enabled: false } }))
-    const r = await drainLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
+    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
     expect(r.enabled).toBe(false)
-    expect(r.draws).toBe(0)
+    expect(r.action).toBe("")
     expect(lotteryMessage(r)).toBe("")
   } finally {
     globalThis.fetch = original
   }
 })
 
-test("drainLottery：LOTTERY_NO_TICKET 时停止，不报错", async () => {
+test("stepLottery：LOTTERY_NO_TICKET 不报错", async () => {
   const original = globalThis.fetch
   try {
-    globalThis.fetch = mockPanel(({ path, method }) => {
+    globalThis.fetch = mockPanel(({ path }) => {
       if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 5, available_blind_boxes: 0 } })
       if (path === "/lottery/draw") return Response.json({ code: 1, reason: "LOTTERY_NO_TICKET", message: "没有次数" }, { status: 400 })
       return Response.json({ code: 1 }, { status: 400 })
     })
-    const r = await drainLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
-    expect(r.draws).toBe(0)
+    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
+    expect(r.action).toBe("")
     expect(r.errors).toEqual([])
   } finally {
     globalThis.fetch = original
   }
 })
 
-test("drainLottery：daily_limit 到达后停止抽奖", async () => {
+test("stepLottery：daily_limit 到达后不抽", async () => {
   const original = globalThis.fetch
   try {
     let draws = 0
     globalThis.fetch = mockPanel(({ path }) => {
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 10, available_blind_boxes: 0, daily_limit: 2, draws_today: 0 } })
-      if (path === "/lottery/draw") {
-        draws++
-        return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: 10 - draws, draws_today: draws } })
-      }
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 10, available_blind_boxes: 0, daily_limit: 2, draws_today: 2 } })
+      if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: {} }) }
       return Response.json({ code: 1 }, { status: 400 })
     })
-    const r = await drainLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
-    expect(r.draws).toBe(2)
+    const r = await stepLottery("https://api.xingchiapi.com", "tok", "opencode/1.19.6")
+    expect(r.action).toBe("")
+    expect(draws).toBe(0)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("tickLottery：3 分钟内不抽，只读状态", async () => {
+  const original = globalThis.fetch
+  try {
+    const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
+    const paths = []
+    globalThis.fetch = mockPanel(({ path }) => {
+      paths.push(path)
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 2, available_blind_boxes: 1, total_tickets: 5 } })
+      return Response.json({ code: 1, message: "不该有动作 " + path }, { status: 400 })
+    })
+    // 先跑一次（首轮无时间戳 → 会动作），再立刻跑第二次（应在冷却内）。
+    const plugin = await XingchiPlugin({ directory: dir, client: {} }, {})
+    const auth = { type: "api", key: "sk-1", accountId: "a@b.com", metadata: { panelToken: "tok" } }
+    const base = "https://api.xingchiapi.com"
+    const ua = "opencode/1.19.6"
+    // 首轮：没有时间戳，会抽一次
+    await tickLottery(null, auth, base, ua)
+    const actionCount = paths.filter((p) => p === "/lottery/draw" || p === "/lottery/blind-box/open").length
+    expect(actionCount).toBeGreaterThan(0)
+    // 第二轮：冷却内，不能再有动作
+    const before = paths.length
+    const win = await tickLottery(null, auth, base, ua)
+    const after = paths.slice(before)
+    expect(after.some((p) => p === "/lottery/draw" || p === "/lottery/blind-box/open")).toBe(false)
+    expect(win?.name).toBe("转盘抽奖")
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("tickLottery：不同账号各自节流互不影响", async () => {
+  const original = globalThis.fetch
+  try {
+    const dir = await mkdtemp(join(tmpdir(), "xc-lottery-"))
+    let draws = 0
+    globalThis.fetch = mockPanel(({ path }) => {
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 5, available_blind_boxes: 0 } })
+      if (path === "/lottery/draw") { draws++; return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 20, available_tickets: 4 } }) }
+      return Response.json({ code: 1 }, { status: 400 })
+    })
+    await XingchiPlugin({ directory: dir, client: {} }, {})
+    const base = "https://api.xingchiapi.com"
+    const ua = "opencode/1.19.6"
+    await tickLottery(null, { type: "api", key: "k1", accountId: "a@b.com", metadata: { panelToken: "t" } }, base, ua)
+    await tickLottery(null, { type: "api", key: "k2", accountId: "c@d.com", metadata: { panelToken: "t" } }, base, ua)
+    // 两个不同账号各自首轮都该抽一次
     expect(draws).toBe(2)
   } finally {
     globalThis.fetch = original
   }
 })
 
-test("checkin 签到成功后会顺带抽奖并把结果拼进消息", async () => {
+test("checkin 不再抽奖（抽奖改由 usage 钩子驱动）", async () => {
   const original = globalThis.fetch
   try {
     const paths = []
@@ -664,41 +740,14 @@ test("checkin 签到成功后会顺带抽奖并把结果拼进消息", async () 
       if (path === "/user/checkin" && method === "POST") {
         return Response.json({ code: 0, data: { amount: 300, status: { total_count: 4 } } })
       }
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 1, available_blind_boxes: 0 } })
-      if (path === "/lottery/draw") return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 100, available_tickets: 0 } })
       return Response.json({ code: 1, message: "unexpected " + path }, { status: 400 })
     })
     const plugin = await XingchiPlugin({ client: {} }, {})
     const auth = { type: "api", key: "sk-1", metadata: { panelToken: "panel-tok" } }
     const res = await plugin.auth.checkin(async () => auth)
     expect(res.outcome).toBe("claimed")
-    expect(res.message).toContain("签到成功")
-    expect(res.message).toContain("转盘抽 1 次")
-    expect(res.message).toContain("100")
-    expect(paths).toContain("POST /lottery/draw")
-  } finally {
-    globalThis.fetch = original
-  }
-})
-
-test("checkin 已签到也会抽奖（攒下的机会不浪费）", async () => {
-  const original = globalThis.fetch
-  try {
-    let drew = false
-    globalThis.fetch = mockPanel(({ path, method }) => {
-      if (path === "/user/checkin" && method === "GET") {
-        return Response.json({ code: 0, data: { enabled: true, claimed_today: true, total_count: 5 } })
-      }
-      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 1, available_blind_boxes: 0 } })
-      if (path === "/lottery/draw") { drew = true; return Response.json({ code: 0, data: { prize_kind: "balance", prize_amount: 50, available_tickets: 0 } }) }
-      return Response.json({ code: 1, message: "unexpected " + path }, { status: 400 })
-    })
-    const plugin = await XingchiPlugin({ client: {} }, {})
-    const auth = { type: "api", key: "sk-1", metadata: { panelToken: "panel-tok" } }
-    const res = await plugin.auth.checkin(async () => auth)
-    expect(res.outcome).toBe("done")
-    expect(drew).toBe(true)
-    expect(res.message).toContain("转盘抽 1 次")
+    expect(res.message).not.toContain("转盘")
+    expect(paths.some((p) => p.includes("/lottery"))).toBe(false)
   } finally {
     globalThis.fetch = original
   }
