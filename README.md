@@ -173,6 +173,26 @@ magpie quota        # 额度窗口上会多一个「每日签到」条目
 并把它写回账号，所以正常情况下不会中途掉线。浏览器登录的账号还挂了 magpie 的
 `auth.refresh` 钩子：令牌快过期时 magpie 会主动续期并写回。
 
+### 转盘抽奖 + 开盲盒
+
+星驰面板还有转盘抽奖和开盲盒：每消耗 500 额度得 1 次抽奖机会，每周一 0 点
+（北京时间）清零，不抽就浪费；转盘每次 5% 概率给「盲盒次数+1」。插件会在签到
+（`auth.checkin`）之后**自动把当前可用次数全部抽完，抽到的盲盒也自动开掉**，
+结果拼进签到消息；账号用量卡片上也会显示「可抽 N 次 · 待开盲盒 M 个」。
+
+面板接口：
+
+| 接口 | 返回 |
+| --- | --- |
+| `GET /api/v1/lottery` | `{ enabled, available_tickets, available_blind_boxes, daily_limit, draws_today, reset_at, prizes, recent_draws }` |
+| `POST /api/v1/lottery/draw` | `{ prize_kind, prize_amount, available_tickets, available_blind_boxes, … }` |
+| `GET /api/v1/lottery/blind-box` | `{ enabled, available, prizes, wheel_chance, reset_at }` |
+| `POST /api/v1/lottery/blind-box/open` | `{ prize_kind, prize_amount, available }` |
+
+奖品种类 `prize_kind`：`balance`（余额）、`dedicated`（专属额度）、`blind_box`
+（盲盒次数+1）。错误码：`LOTTERY_NO_TICKET` / `LOTTERY_DAILY_LIMIT` /
+`LOTTERY_BUSY`（自动退避重试）/ `BLIND_BOX_NO_CHANCE`。抽奖失败不影响签到结果。
+
 ## Claude 模型（Anthropic 上游）⭐ 本仓库新增
 
 网关把 Claude 模型（`claude-opus-4-8`、`claude-opus-5`、`claude-opus-5-5` 等）

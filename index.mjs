@@ -941,6 +941,128 @@ function classifyCheckin(status, amount) {
   }
 }
 
+// ---- 转盘抽奖 + 开盲盒 ---------------------------------------------------
+//
+// 面板 API（与签到同一套 JWT 鉴权）：
+//   GET  /api/v1/lottery              -> { enabled, available_tickets, available_blind_boxes,
+//                                          daily_limit, draws_today, remaining_today, reset_at, prizes, recent_draws }
+//   POST /api/v1/lottery/draw         -> { prize_index, prize_kind, prize_label, prize_amount,
+//                                          available_tickets, available_blind_boxes, draws_today, remaining_today }
+//   GET  /api/v1/lottery/blind-box    -> { enabled, available, prizes, wheel_chance, reset_at }
+//   POST /api/v1/lottery/blind-box/open -> { prize_kind, prize_amount, available }
+//
+// 规则：每消耗 500 额度得 1 次抽奖机会，每周一 0 点（北京时间）清零，不抽就浪费；
+// 转盘每次 5% 概率给「盲盒次数+1」。奖品种类 kind：balance（余额）/ dedicated（专属额度）/ blind_box。
+// 错误码：LOTTERY_NO_TICKET / LOTTERY_DAILY_LIMIT / LOTTERY_BUSY / BLIND_BOX_NO_CHANCE。
+//
+// 把当前可用次数全部用掉。失败不抛，尽量带回已抽到的结果，供调用方拼进消息。
+async function drainLottery(panelBase, token, ua, { maxDraws = 200, maxBoxes = 200 } = {}) {
+  const out = {
+    enabled: true,
+    draws: 0, // 转盘抽了几次
+    balance: 0, // 转盘抽到的余额
+    blindTickets: 0, // 转盘抽到的「盲盒次数+1」
+    boxes: 0, // 开了几个盲盒
+    boxBalance: 0, // 盲盒开到的余额
+    boxDedicated: 0, // 盲盒开到的专属额度
+    errors: [],
+  }
+  if (!token) return { ...out, enabled: false }
+
+  const call = async (path, method = "GET") => {
+    try {
+      return await panelRequest(panelBase, path, { token, method, ua })
+    } catch (err) {
+      return { ok: false, status: 0, reason: "NETWORK", message: String(err?.message ?? err) }
+    }
+  }
+  // 抽奖/开盒遇到 LOTTERY_BUSY 时退避重试几次；其他错误直接交给调用方判断。
+  const busyRetry = async (fn, tries = 3) => {
+    let last
+    for (let i = 0; i < tries; i++) {
+      last = await fn()
+      if (last.ok || last.reason !== "LOTTERY_BUSY") return last
+      await new Promise((r) => setTimeout(r, 400 * (i + 1)))
+    }
+    return last
+  }
+
+  const status = await call("/lottery")
+  if (!status.ok) {
+    out.errors.push(status.message ?? `HTTP ${status.status}`)
+    return { ...out, enabled: false }
+  }
+  if (status.data?.enabled === false) return { ...out, enabled: false }
+
+  let tickets = Number(status.data?.available_tickets) || 0
+  let boxes = Number(status.data?.available_blind_boxes) || 0
+  const dailyLimit = Number(status.data?.daily_limit) || 0
+  let drawsToday = Number(status.data?.draws_today) || 0
+
+  // 1) 抽转盘。循环次数在开抽前固定：服务端在 draw 响应里回传的是「递减后」
+  // 的 available_tickets，若把它当循环上界会少抽一次。
+  const drawCount = Math.min(tickets, maxDraws)
+  for (let i = 0; i < drawCount; i++) {
+    if (dailyLimit > 0 && drawsToday >= dailyLimit) break
+    const draw = await busyRetry(() => call("/lottery/draw", "POST"))
+    if (!draw.ok) {
+      if (draw.reason === "LOTTERY_NO_TICKET" || draw.reason === "LOTTERY_DAILY_LIMIT") break
+      out.errors.push(draw.message ?? `HTTP ${draw.status}`)
+      break
+    }
+    out.draws++
+    const kind = draw.data?.prize_kind
+    const amount = Number(draw.data?.prize_amount) || 0
+    if (kind === "blind_box") out.blindTickets++
+    else if (amount > 0) out.balance += amount
+    // 服务端在 draw 响应里回传了最新计数，用它覆盖，避免本地估算漂移。
+    if (typeof draw.data?.available_tickets === "number") tickets = draw.data.available_tickets
+    if (typeof draw.data?.available_blind_boxes === "number") boxes = draw.data.available_blind_boxes
+    if (typeof draw.data?.draws_today === "number") drawsToday = draw.data.draws_today
+  }
+
+  // 2) 开盲盒（draw 可能新增盲盒次数，所以抽完再读一次最新可用数）
+  if (boxes > 0) {
+    const info = await call("/lottery/blind-box")
+    if (info.ok && typeof info.data?.available === "number") boxes = info.data.available
+    const boxCount = Math.min(boxes, maxBoxes)
+    for (let i = 0; i < boxCount; i++) {
+      const open = await busyRetry(() => call("/lottery/blind-box/open", "POST"))
+      if (!open.ok) {
+        if (open.reason === "BLIND_BOX_NO_CHANCE") break
+        out.errors.push(open.message ?? `HTTP ${open.status}`)
+        break
+      }
+      out.boxes++
+      const kind = open.data?.prize_kind
+      const amount = Number(open.data?.prize_amount) || 0
+      if (kind === "dedicated") out.boxDedicated += amount
+      else out.boxBalance += amount
+      if (typeof open.data?.available === "number") boxes = open.data.available
+    }
+  }
+  return out
+}
+
+// 把 drainLottery 的结果拼成一句中文，没有收获时返回空串。
+function lotteryMessage(r) {
+  if (!r || r.enabled === false) return ""
+  const parts = []
+  if (r.draws > 0) {
+    const gain = r.balance > 0 ? `得 ${r.balance} 额度` : ""
+    const box = r.blindTickets > 0 ? `${r.blindTickets} 次盲盒` : ""
+    const tail = [gain, box].filter(Boolean).join("，")
+    parts.push(`转盘抽 ${r.draws} 次${tail ? `（${tail}）` : ""}`)
+  }
+  if (r.boxes > 0) {
+    const bal = r.boxBalance > 0 ? `${r.boxBalance} 额度` : ""
+    const ded = r.boxDedicated > 0 ? `${r.boxDedicated} 专属额度` : ""
+    const gain = [bal, ded].filter(Boolean).join(" + ")
+    parts.push(`开盲盒 ${r.boxes} 个${gain ? `得 ${gain}` : ""}`)
+  }
+  return parts.join(" · ")
+}
+
 function uaToken(ua) {
   if (!ua) return null
   const slash = ua.indexOf("/")
@@ -1322,6 +1444,24 @@ async function readPanelUsageWindows(input, auth, panelBase, ua) {
   if (Number.isFinite(dedicated)) {
     windows.push({ name: "专属额度", display: `${dedicated.toFixed(2)} 额度`, aside: true })
   }
+
+  // 转盘抽奖 / 盲盒：可抽次数、待开盒数、本周清零时间。读取失败就跳过，不影响其他卡片。
+  const lot = await read("/lottery", token)
+  if (lot?.ok && lot.data?.enabled !== false) {
+    const tickets = Number(lot.data?.available_tickets) || 0
+    const boxes = Number(lot.data?.available_blind_boxes) || 0
+    const resetAt = typeof lot.data?.reset_at === "string" ? lot.data.reset_at : ""
+    const totalTickets = Number(lot.data?.total_tickets) || 0
+    const parts = []
+    if (tickets > 0) parts.push(`可抽 ${tickets} 次`)
+    if (boxes > 0) parts.push(`待开盲盒 ${boxes} 个`)
+    windows.push({
+      name: "转盘抽奖",
+      display: parts.length ? parts.join(" · ") : `本周已抽完（共 ${totalTickets} 次）`,
+      ...(resetAt ? { resetsAt: resetAt } : {}),
+      aside: true,
+    })
+  }
   return windows
 }
 
@@ -1369,6 +1509,8 @@ export const _internal = {
   probeToolSupport,
   mapWithLimit,
   classifyCheckin,
+  drainLottery,
+  lotteryMessage,
   extractList,
   parseTokenInput,
   apiKeyOf,
@@ -1663,98 +1805,126 @@ export const XingchiPlugin = async (input, options) => {
         }
       },
       // 每日签到：面板的 /user/checkin，用网页会话令牌鉴权。
+      // 签到后自动把转盘抽奖次数抽完、盲盒开完（用户要求「自动抽完 + 自动开盒」）。
       async checkin(getAuth) {
         const auth = await getAuth()
         if (!apiKeyOf(auth)) return { outcome: "failed", message: "账号未登录" }
 
         const ua = uaForAccount(auth, userAgent)
-        let token = String(panelTokenOf(auth) ?? "").trim()
-        if (!token) {
-          return {
-            outcome: "ineligible",
-            message:
-              "该账号没有网页会话令牌，无法自动签到。请用「Xingchi 浏览器登录」或「网页令牌」方式登录。",
-          }
-        }
 
-        let state
-        try {
-          state = await panelRequest(panelBase, "/user/checkin", { token, ua })
-        } catch (err) {
-          return { outcome: "failed", message: `无法访问面板：${String(err?.message ?? err)}` }
-        }
-
-        // 会话过期：拿 refresh_token 换一张新的，再试一次。
-        if (state.status === 401) {
-          const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua)
-          if (!renewed || renewed.dead) {
+        // 内层函数返回 { result, token }，token 是续期后的最新面板会话（可能为空）。
+        const runCheckin = async () => {
+          let token = String(panelTokenOf(auth) ?? "").trim()
+          if (!token) {
             return {
-              outcome: "failed",
-              message: "网页会话已过期，请重新登录（magpie plugin login xingchi）",
+              result: {
+                outcome: "ineligible",
+                message:
+                  "该账号没有网页会话令牌，无法自动签到。请用「Xingchi 浏览器登录」或「网页令牌」方式登录。",
+              },
+              token: "",
             }
           }
-          token = renewed.accessToken
-          await persistPanelSession(input, auth, renewed)
+
+          let state
           try {
             state = await panelRequest(panelBase, "/user/checkin", { token, ua })
           } catch (err) {
-            return { outcome: "failed", message: `无法访问面板：${String(err?.message ?? err)}` }
+            return { result: { outcome: "failed", message: `无法访问面板：${String(err?.message ?? err)}` }, token }
           }
+
+          // 会话过期：拿 refresh_token 换一张新的，再试一次。
+          if (state.status === 401) {
+            const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua)
+            if (!renewed || renewed.dead) {
+              return {
+                result: {
+                  outcome: "failed",
+                  message: "网页会话已过期，请重新登录（magpie plugin login xingchi）",
+                },
+                token: "",
+              }
+            }
+            token = renewed.accessToken
+            await persistPanelSession(input, auth, renewed)
+            try {
+              state = await panelRequest(panelBase, "/user/checkin", { token, ua })
+            } catch (err) {
+              return { result: { outcome: "failed", message: `无法访问面板：${String(err?.message ?? err)}` }, token }
+            }
+          }
+
+          if (!state.ok) {
+            return {
+              result: { outcome: "failed", message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}` },
+              token,
+            }
+          }
+
+          const status = state.data ?? {}
+          // 下次可领的时间（北京时间 0 点），magpie 用它显示"何时再问"
+          const next = typeof status.next_claim_at === "string" ? status.next_claim_at : ""
+          if (status.enabled === false) {
+            return { result: { outcome: "inactive", message: "站点当前没有开启每日签到活动" }, token }
+          }
+          if (status.claimed_today === true) {
+            const total = typeof status.total_count === "number" ? status.total_count : undefined
+            return {
+              result: {
+                outcome: "done",
+                streak: total,
+                ...(next ? { until: next } : {}),
+                message: `今天已签到${total ? `，累计 ${total} 次` : ""}`,
+              },
+              token,
+            }
+          }
+
+          // 领取
+          let claim
+          try {
+            claim = await panelRequest(panelBase, "/user/checkin", { method: "POST", token, ua })
+          } catch (err) {
+            return { result: { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }, token }
+          }
+
+          if (claim.ok) {
+            const amount = claim.data?.amount ?? status.amount
+            const total = claim.data?.status?.total_count ?? status.total_count
+            return {
+              result: {
+                outcome: "claimed",
+                credit: typeof amount === "number" ? amount : undefined,
+                streak: typeof total === "number" ? total : undefined,
+                ...(next ? { until: next } : {}),
+                message: `签到成功，获得 ${typeof amount === "number" ? amount : 0} 额度`,
+              },
+              token,
+            }
+          }
+          if (claim.reason === "CHECKIN_ALREADY_CLAIMED") {
+            return {
+              result: { outcome: "done", ...(next ? { until: next } : {}), message: "今天已经签过到了" },
+              token,
+            }
+          }
+          return { result: { outcome: "failed", message: `签到失败：${claim.message ?? `HTTP ${claim.status}`}` }, token }
         }
 
-        if (!state.ok) {
-          return {
-            outcome: "failed",
-            message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}`,
+        const { result, token } = await runCheckin()
+        // 签到状态正常（claimed / done）且拿到有效面板会话时，把抽奖/盲盒机会用掉。
+        // 抽奖失败不影响签到结果（机会不抽也会在每周一清零，所以尽力而为）。
+        if (token && (result.outcome === "claimed" || result.outcome === "done")) {
+          try {
+            const lot = await drainLottery(panelBase, token, ua)
+            const msg = lotteryMessage(lot)
+            if (msg) result.message = `${result.message} · ${msg}`
+            if (lot.errors?.length) result.message += `（抽奖提示：${lot.errors[0]}）`
+          } catch {
+            // 抽奖异常：忽略，签到结果照常返回
           }
         }
-
-        const status = state.data ?? {}
-        // 下次可领的时间（北京时间 0 点），magpie 用它显示"何时再问"
-        const next = typeof status.next_claim_at === "string" ? status.next_claim_at : ""
-        if (status.enabled === false) {
-          return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
-        }
-        if (status.claimed_today === true) {
-          const total = typeof status.total_count === "number" ? status.total_count : undefined
-          return {
-            outcome: "done",
-            streak: total,
-            ...(next ? { until: next } : {}),
-            message: `今天已签到${total ? `，累计 ${total} 次` : ""}`,
-          }
-        }
-
-        // 领取
-        let claim
-        try {
-          claim = await panelRequest(panelBase, "/user/checkin", { method: "POST", token, ua })
-        } catch (err) {
-          return { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }
-        }
-
-        if (claim.ok) {
-          const amount = claim.data?.amount ?? status.amount
-          const total = claim.data?.status?.total_count ?? status.total_count
-          return {
-            outcome: "claimed",
-            credit: typeof amount === "number" ? amount : undefined,
-            streak: typeof total === "number" ? total : undefined,
-            ...(next ? { until: next } : {}),
-            message: `签到成功，获得 ${typeof amount === "number" ? amount : 0} 额度`,
-          }
-        }
-        if (claim.reason === "CHECKIN_ALREADY_CLAIMED") {
-          return {
-            outcome: "done",
-            ...(next ? { until: next } : {}),
-            message: "今天已经签过到了",
-          }
-        }
-        return {
-          outcome: "failed",
-          message: `签到失败：${claim.message ?? `HTTP ${claim.status}`}`,
-        }
+        return result
       },
       // magpie 自己的钩子：账号的会话快过期时由 magpie 调，续期后写回账号。
       // 面板令牌过期不影响网关请求，但签到要用，所以两者都要保住。
