@@ -227,6 +227,48 @@ test("指纹伴随头齐全且含 anthropic-beta", () => {
   expect(h["x-stainless-lang"]).toBe("js")
 })
 
+test("variantOf 对同一输入稳定，对不同输入分散", () => {
+  const { variantOf } = _internal
+  expect(variantOf("a@b.com")).toBe(variantOf("a@b.com"))
+  expect(variantOf("a@b.com")).not.toBe(variantOf("c@d.com"))
+  expect(variantOf("")).toBe(0)
+  expect(variantOf(undefined)).toBe(0)
+  // 相近长度邮箱不应扎堆到同一槽（FNV + avalanche）
+  const slots = new Set(
+    ["2943629243@qq.com", "davidciwu33@gmail.com", "158952524", "a@b.co", "x@y.co"].map(
+      (s) => variantOf("ua:" + s) % 8,
+    ),
+  )
+  expect(slots.size).toBeGreaterThanOrEqual(3)
+})
+
+test("uaForAccount 按账号稳定分配 UA，显式覆盖优先", () => {
+  const { uaForAccount } = _internal
+  const a = { accountId: "2943629243@qq.com" }
+  expect(uaForAccount(a)).toBe(uaForAccount({ accountId: "2943629243@qq.com" }))
+  expect(uaForAccount(a, "omp/18.22.2")).toBe("omp/18.22.2")
+  // 没有斜杠的字符串不是合法 UA，覆盖被忽略，回落到按账号派生。
+  expect(uaForAccount(a, "not-a-ua")).toBe(uaForAccount(a))
+})
+
+test("多账号的 UA 与指纹互不相同（账号隔离）", () => {
+  const { uaForAccount, accountVariant, claudeFingerprintHeaders } = _internal
+  const accts = [
+    { accountId: "2943629243@qq.com" },
+    { accountId: "davidciwu33@gmail.com" },
+    { accountId: "158952524" },
+  ]
+  const uas = new Set(accts.map((a) => uaForAccount(a)))
+  const fps = new Set(
+    accts.map((a) => {
+      const h = claudeFingerprintHeaders(accountVariant(a))
+      return `${h["x-stainless-package-version"]}/${h["x-stainless-runtime-version"]}`
+    }),
+  )
+  expect(uas.size).toBe(3)
+  expect(fps.size).toBe(3)
+})
+
 test("已知拒绝强制 tool_choice 的模型被记录", () => {
   expect(CLAUDE_NO_FORCED_TOOL.has("claude-opus-5-5")).toBe(true)
 })

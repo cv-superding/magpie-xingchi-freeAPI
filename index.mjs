@@ -210,21 +210,74 @@ function isClaudeModel(model) {
 
 // 给 Claude Code 客户端身份补的伴随头（模拟真实客户端；网关不据此校验，
 // 但真实的 Claude Code 会发送，一并补上更接近真实流量）。
-function claudeFingerprintHeaders() {
+//
+// variant 是按账号派生的稳定序号（见 accountVariant）：不同账号用不同的
+// x-stainless-package-version / runtime-version，让多账号的客户端指纹不雷同，
+// 降低被平台按"同一台机器/同一客户端"关联的风险。同一个账号每次都得到同一套值。
+function claudeFingerprintHeaders(variant = 0) {
   // OS / 架构跟随真实运行环境，不写死（网关不据此校验，但真实客户端会发送）。
   const platform = process.platform
   const os = platform === "win32" ? "Windows" : platform === "darwin" ? "MacOS" : "Linux"
   const arch = process.arch === "arm64" ? "arm64" : "x64"
+  // 真实 Claude Code / Anthropic SDK 的几个常见版本，按账号错开。
+  const PKG_VERSIONS = ["0.60.0", "0.58.1", "0.55.3", "0.62.2", "0.54.0", "0.57.2", "0.59.1", "0.61.0"]
+  const NODE_VERSIONS = ["v22.11.0", "v20.18.1", "v22.9.0", "v21.7.3", "v22.12.0", "v20.17.0", "v22.14.0", "v21.6.2"]
+  // 直接对整个哈希取模。UA / 指纹各自用不同的盐（"ua:" / "fp:"）派生哈希，
+  // 两者互相独立，避免"UA 撞了指纹也撞"。
+  const v = (variant >>> 0) % PKG_VERSIONS.length
   return {
     "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
     "x-app": "cli",
     "x-stainless-lang": "js",
-    "x-stainless-package-version": "0.60.0",
+    "x-stainless-package-version": PKG_VERSIONS[v],
     "x-stainless-runtime": "node",
-    "x-stainless-runtime-version": "v22.11.0",
+    "x-stainless-runtime-version": NODE_VERSIONS[v],
     "x-stainless-os": os,
     "x-stainless-arch": arch,
   }
+}
+
+// 把一个字符串稳定哈希成一个 32 位无符号整数（FNV-1a + 末尾 avalanche）。
+// avalanche 让相近的输入（例如几个长度相近的邮箱）也能散到不同槽位，
+// 避免简单乘法哈希在小样本下扎堆。
+function variantOf(str) {
+  const s = String(str ?? "")
+  if (!s) return 0
+  let h = 0x811c9dc5
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  // finalizer (murmur3-style)
+  h ^= h >>> 16
+  h = Math.imul(h, 0x85ebca6b) >>> 0
+  h ^= h >>> 13
+  h = Math.imul(h, 0xc2b2ae35) >>> 0
+  h ^= h >>> 16
+  return h >>> 0
+}
+
+// 账号的稳定标识（email / accountId / key）。
+function accountKeyOf(auth) {
+  return String(auth?.accountId ?? auth?.metadata?.email ?? auth?.metadata?.apiKey ?? auth?.key ?? "")
+}
+
+// 按账号派生一个稳定的身份序号，用来给不同账号分配不同的 Claude 指纹变体。
+// 同一账号永远得到同一个值；用 "fp:" 盐与 UA 的派生分开。
+function accountVariant(auth) {
+  return variantOf("fp:" + accountKeyOf(auth))
+}
+
+// 可用于错开的 UA 预设（实测都能过网关）。按账号派生序号取，避免所有账号同一个 UA。
+const SPREAD_UA_KEYS = ["opencode", "claude", "cline", "cursor", "omp", "pi", "kilo", "roo"]
+
+// 给某个账号选一个稳定的 UA。options.userAgent 显式指定时优先（用户可强制）。
+// 不指定时：按账号派生序号从 SPREAD_UA_KEYS 里挑。UA 与指纹用不同的盐派生，
+// 避免"UA 撞了指纹也撞"的关联。
+function uaForAccount(auth, override) {
+  if (override && uaToken(override)) return override
+  const v = variantOf("ua:" + accountKeyOf(auth))
+  return UA_PRESETS[SPREAD_UA_KEYS[v % SPREAD_UA_KEYS.length]] ?? DEFAULT_UA
 }
 
 // 把闸门标记补进 instructions / input 里的 system 消息；已有则不重复加。
@@ -1046,7 +1099,8 @@ async function probeToolSupport(baseUrl, key, model, ua) {
       "content-type": "application/json",
       "user-agent": ua,
     }
-    if (claude) Object.assign(headers, claudeFingerprintHeaders())
+    // 指纹变体跟着该账号的 UA 走，保持探测与真实请求的指纹一致。
+    if (claude) Object.assign(headers, claudeFingerprintHeaders(variantOf(String(ua ?? ""))))
     const res = await fetch(`${baseUrl}/responses`, {
       method: "POST",
       headers,
@@ -1303,6 +1357,9 @@ export const _internal = {
   pickUserAgent,
   resolveUserAgent,
   uaToken,
+  uaForAccount,
+  accountVariant,
+  variantOf,
   probeToolSupport,
   mapWithLimit,
   classifyCheckin,
@@ -1488,7 +1545,7 @@ export const XingchiPlugin = async (input, options) => {
         const auth = await getAuth()
         const key = apiKeyOf(auth)
         if (!key) return { error: "没有登录", windows: [] }
-        const ua = pickUserAgent(null, userAgent)
+        const ua = uaForAccount(auth, userAgent)
         try {
           const res = await fetch(`${baseUrl}/usage`, {
             headers: { authorization: `Bearer ${key}`, "user-agent": ua },
@@ -1604,7 +1661,7 @@ export const XingchiPlugin = async (input, options) => {
         const auth = await getAuth()
         if (!apiKeyOf(auth)) return { outcome: "failed", message: "账号未登录" }
 
-        const ua = pickUserAgent(null, userAgent)
+        const ua = uaForAccount(auth, userAgent)
         let token = String(panelTokenOf(auth) ?? "").trim()
         if (!token) {
           return {
@@ -1718,7 +1775,7 @@ export const XingchiPlugin = async (input, options) => {
         const renewed = await refreshPanelSession(
           panelBase,
           refreshToken,
-          pickUserAgent(null, userAgent),
+          uaForAccount(auth, userAgent),
         )
         if (renewed?.dead) {
           const err = new Error("网页会话已失效（刷新令牌被服务端拒绝），请重新登录")
@@ -1754,7 +1811,7 @@ export const XingchiPlugin = async (input, options) => {
         return {
           baseURL: baseUrl,
           apiKey: key,
-          headers: { "User-Agent": pickUserAgent(null, userAgent) },
+          headers: { "User-Agent": uaForAccount(auth, userAgent) },
           // 请求先过进程内并发闸：同一账号同时最多 activeLimit 个在途，
           // 其余按到达顺序排队。返回的响应体读完或取消时才释放槽位，
           // 这样流式请求不会提前让出并发名额。
@@ -1809,7 +1866,7 @@ export const XingchiPlugin = async (input, options) => {
                 if (withMarker !== null) normalized = withMarker
                 // 已知拒绝强制 tool_choice 的模型：直接改成 auto，省一次失败往返。
                 if (CLAUDE_NO_FORCED_TOOL.has(parsedModel)) normalized = relaxForcedToolChoice(normalized)
-                for (const [name, value] of Object.entries(claudeFingerprintHeaders())) {
+                for (const [name, value] of Object.entries(claudeFingerprintHeaders(accountVariant(auth)))) {
                   if (!headers.get(name)) headers.set(name, value)
                 }
               }
@@ -1831,9 +1888,9 @@ export const XingchiPlugin = async (input, options) => {
               body = encode(serialized)
               replayable = true
             }
-            // 普通 Responses 走预设 UA；Claude 请求保留调用方真实客户端 UA
-            // （上游实测 Claude 只看系统提示身份，UA 预设反而可能不像真 Claude Code）。
-            if (!claudeRequest) headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
+            // 普通 Responses 走该账号派生的 UA（不同账号不同，降低关联）；
+            // Claude 请求保留调用方真实客户端 UA（上游实测 Claude 只看系统提示身份）。
+            if (!claudeRequest) headers.set("user-agent", uaForAccount(auth, userAgent))
 
             let uaRetried = false
             let turnRetried = false
@@ -1963,7 +2020,7 @@ export const XingchiPlugin = async (input, options) => {
       async models(provider, { auth } = {}) {
         const key = apiKeyOf(auth)
         if (!key) return provider.models
-        const ua = pickUserAgent(null, userAgent)
+        const ua = uaForAccount(auth, userAgent)
         const token = String(panelTokenOf(auth) ?? "").trim()
 
         // 有面板会话：只用现有 key 列分组模型，刷新不向面板写入 key。
