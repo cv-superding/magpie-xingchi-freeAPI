@@ -2227,3 +2227,38 @@ test("refresh：续期成功时返回新令牌并同步 metadata，同时写回�
     globalThis.fetch = original
   }
 })
+
+// ---- 代理故障时的直连兜底 ------------------------------------------------
+
+test("isTransportError 识别代理/传输层故障，不误判业务错误", () => {
+  const { isTransportError } = _internal
+  // 传输层故障 → true
+  expect(isTransportError(Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED" } }))).toBe(true)
+  expect(isTransportError(Object.assign(new Error("x"), { cause: { code: "ECONNRESET" } }))).toBe(true)
+  expect(isTransportError(Object.assign(new Error("x"), { code: "UND_ERR_SOCKET" }))).toBe(true)
+  expect(isTransportError(new Error("proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused"))).toBe(true)
+  expect(isTransportError(new Error("fetch failed"))).toBe(true)
+  expect(isTransportError(Object.assign(new Error("x"), { cause: { code: "EAI_AGAIN" } }))).toBe(true)
+  // 业务错误 → false
+  expect(isTransportError(Object.assign(new Error("x"), { code: "INVALID_TOKEN" }))).toBe(false)
+  expect(isTransportError(new Error("HTTP 401"))).toBe(false)
+  expect(isTransportError(null)).toBe(false)
+  expect(isTransportError("oops")).toBe(false)
+})
+
+
+test("directFetchFor 只在传输层故障时给出直连，且 signal 已取消时不兜底", () => {
+  const { directFetchFor, isTransportError } = _internal
+  const fakeDirect = async () => new Response("{}")
+  const transportErr = Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED" } })
+  // 传输层故障 → 返回直连函数
+  expect(directFetchFor(transportErr, undefined, fakeDirect)).toBe(fakeDirect)
+  // 业务错误 → null
+  expect(directFetchFor(new Error("HTTP 401"), undefined, fakeDirect)).toBe(null)
+  // signal 已取消 → null（不无谓重试）
+  const aborted = AbortSignal.abort()
+  expect(directFetchFor(transportErr, aborted, fakeDirect)).toBe(null)
+  // 没有原生 fetch → null
+  expect(directFetchFor(transportErr, undefined, null)).toBe(null)
+  expect(isTransportError(transportErr)).toBe(true)
+})

@@ -441,6 +441,50 @@ function panelUrl(panelBase, path) {
   return `${String(panelBase).replace(/\/+$/, "")}${PANEL_PREFIX}${path}`
 }
 
+// ---- 代理故障时的直连兜底 ------------------------------------------------
+//
+// magpie 把每个供应商的代理配置注入到插件的 globalThis.fetch 上。如果用户
+// 的 Clash 节点挂了或换了订阅，控制台请求（签到、额度、抽奖）会跟着一起失败。
+// 星驰是国内站点，直连通常更快也更稳，所以控制台请求遇到「传输层故障」时
+// 改走不带代理的原生 fetch 再试一次。模型流量不走这条路（它可能需要代理才能
+// 到达上游），保持宿主配置不变。
+//
+// 捕获原生 fetch：Bun 下 Bun.fetch 是未被代理替换的原始实现；其他运行时如果
+// globalThis.fetch 已被替换，就退回一个不可用的占位（此时不做直连兜底）。
+const nativeFetch = (() => {
+  try {
+    if (typeof Bun !== "undefined" && typeof Bun.fetch === "function" && Bun.fetch !== globalThis.fetch) {
+      return Bun.fetch.bind(Bun)
+    }
+  } catch {
+    // 没有 Bun：看 globalThis.fetch 是不是原生（没被宿主替换）
+  }
+  // 拿不到确定未代理的实现就不做兜底，避免误用代理 fetch 反复失败。
+  return null
+})()
+
+// 判断一个错误是不是「传输层 / 代理」故障（而不是业务错误）。
+function isTransportError(error) {
+  if (!error || typeof error !== "object") return false
+  const code = error.cause?.code ?? error.code
+  if (typeof code === "string" &&
+      /^(ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|ENETUNREACH|EHOSTUNREACH|UND_ERR_)/i.test(code)) {
+    return true
+  }
+  const text = `${error.cause?.message ?? ""} ${error.message ?? ""}`
+  return /proxyconnect|fetch failed|socket (?:hang up|closed)|network (?:error|is unreachable|is down)|connection refused/i.test(text)
+}
+
+// 代理故障时返回一个直连的 fetch 函数；否则返回 null（不该兜底）。
+// signal 已被取消（用户中断/超时）时不兜底，避免无谓重试。
+// direct 可注入（测试用），默认用捕获到的原生 fetch。
+function directFetchFor(error, signal, direct = nativeFetch) {
+  if (!direct) return null
+  if (signal?.aborted) return null
+  if (!isTransportError(error)) return null
+  return direct
+}
+
 // 面板响应统一包一层 { code: 0, message: "success", data: {...} }，
 // 错误则是 { code, message, reason? }。这里统一拆成 { status, ok, data, reason, message }。
 async function panelRequest(panelBase, path, options = {}) {
@@ -450,13 +494,25 @@ async function panelRequest(panelBase, path, options = {}) {
   if (ua) headers["user-agent"] = ua
   if (body !== undefined) headers["content-type"] = "application/json"
 
-  const res = await fetch(panelUrl(panelBase, path), {
+  const init = {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     // 面板挂了就当没有，不能把宿主的额度查询一起拖死
     signal: signal ?? AbortSignal.timeout(10000),
-  })
+  }
+
+  let res
+  try {
+    res = await fetch(panelUrl(panelBase, path), init)
+  } catch (error) {
+    // 代理节点挂了（proxyconnect / ECONNREFUSED 等）时，面板请求改直连再试一次。
+    // 星驰是国内站点，直连通常更快；代理挂掉不该连带把签到和额度读取一起弄死。
+    // 只对控制台请求（本函数）这样做，模型流量仍走宿主配置的代理。
+    const direct = directFetchFor(error, init.signal)
+    if (!direct) throw error
+    res = await direct(panelUrl(panelBase, path), init)
+  }
 
   const text = await res.text()
   let parsed
@@ -1735,6 +1791,10 @@ export const _internal = {
   variantOf,
   probeToolSupport,
   isRetryableStreamError,
+  isTransportError,
+  nativeFetch,
+  directFetchFor,
+  panelRequest,
   mapWithLimit,
   classifyCheckin,
   stepLottery,
@@ -1928,11 +1988,20 @@ export const XingchiPlugin = async (input, options) => {
 
         // 账号自己的 key 可能挂在已被删除的分组上（GROUP_DELETED）。有面板会话时，
         // 换用该账号任意一把「分组仍存在」的 key 来读额度，否则卡片永远 403。
-        const fetchUsage = async (credential) =>
-          fetch(`${baseUrl}/usage`, {
+        // 额度读取属于控制台请求：代理挂了改直连再试一次。
+        const fetchUsage = async (credential) => {
+          const init = {
             headers: { authorization: `Bearer ${credential}`, "user-agent": ua },
             signal: AbortSignal.timeout(15000),
-          })
+          }
+          try {
+            return await fetch(`${baseUrl}/usage`, init)
+          } catch (error) {
+            const direct = directFetchFor(error, init.signal)
+            if (!direct) throw error
+            return direct(`${baseUrl}/usage`, init)
+          }
+        }
 
         try {
           let res = await fetchUsage(key)
