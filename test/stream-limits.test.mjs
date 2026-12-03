@@ -321,3 +321,70 @@ test("HTTP 403 JSON 已有模型输出时不因 UA 拒绝重新发送", async ()
     expect(calls).toBe(1)
   })
 })
+
+// ---- 流内临时故障重试 --------------------------------------------------
+
+const forbidden = event("response.failed", {
+  response: { status: "failed", error: { code: "upstream_error", message: "Upstream access forbidden, please contact administrator" } },
+})
+
+test("流内 Upstream access forbidden（HTTP 200）会重试，第二次成功", async () => {
+  let calls = 0
+  await withFetch(() => {
+    calls++
+    return response(calls === 1 ? created + forbidden : created + added + completed)
+  }, async () => {
+    const result = await send(await client(), 2)
+    expect(calls).toBe(2)
+    expect(result.status).toBe(200)
+    // 第二次的流原样透传给 agent（含 added + completed，不含第一次的失败帧）
+    expect(await result.text()).toBe(created + added + completed)
+  })
+})
+
+test("流内临时故障重试有上限，连续失败后不再重试并原样返回", async () => {
+  let calls = 0
+  await withFetch(() => {
+    calls++
+    return response(created + forbidden)
+  }, async () => {
+    const result = await send(await client(), 2)
+    // 1 次原始 + 2 次重试
+    expect(calls).toBe(3)
+    expect(result.status).toBe(200)
+    expect(await result.text()).toContain("Upstream access forbidden")
+  })
+})
+
+test("流内不可重试的错误（内容过滤）不重试，直接返回", async () => {
+  let calls = 0
+  const blocked = event("response.failed", {
+    response: { status: "failed", error: { code: "content_filter", message: "content_filter: your request was blocked" } },
+  })
+  await withFetch(() => {
+    calls++
+    return response(created + blocked)
+  }, async () => {
+    const result = await send(await client(), 2)
+    expect(calls).toBe(1)
+    expect(await result.text()).toContain("content_filter")
+  })
+})
+
+test("已开始输出后即使流内失败也不重试（避免重复内容）", async () => {
+  let calls = 0
+  await withFetch(() => {
+    calls++
+    return response(created + added + forbidden)
+  }, async () => {
+    const result = await send(await client(), 2)
+    expect(calls).toBe(1)
+    expect(await result.text()).toContain("Upstream access forbidden")
+  })
+})
+
+test("inspectStreamTurnLimit 暴露流内错误文本与类型", async () => {
+  const inspected = await inspectStreamTurnLimit(response(created + forbidden))
+  expect(inspected.errorCode).toBe("upstream_error")
+  expect(inspected.errorMessage).toContain("Upstream access forbidden")
+})

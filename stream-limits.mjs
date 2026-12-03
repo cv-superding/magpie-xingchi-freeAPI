@@ -10,6 +10,12 @@ class StreamLimits {
   limit
   feedback
   errorCode
+  // 流内失败事件（response.failed / error）的错误文本与 HTTP 状态。
+  // 上游有时先回 200 开流、再在流里吐错误（如 "Upstream access forbidden"），
+  // 调用方据此判断能不能重试。
+  errorMessage
+  errorType
+  failedStatus
 
   push(chunk, final = false) {
     this.text += this.decoder.decode(chunk, { stream: !final })
@@ -28,6 +34,11 @@ class StreamLimits {
       if (type === "response.failed" || type === "error") {
         const error = payload?.response?.error ?? payload?.error ?? payload
         if (typeof error?.code === "string") this.errorCode = error.code
+        if (typeof error?.message === "string") this.errorMessage = error.message
+        if (typeof error?.type === "string") this.errorType = error.type
+        // 有的上游把 HTTP 状态塞进 response.status_code 或顶层 status_code。
+        const status = payload?.response?.status_code ?? payload?.status_code ?? payload?.response?.status
+        if (Number.isInteger(status)) this.failedStatus = status
         const feedback = parseTurnFeedback(payload)
         if (feedback !== undefined) {
           this.feedback = feedback
@@ -101,6 +112,12 @@ export async function inspectStreamTurnLimit(response, onLimit, { peek = true, s
   const limit = peek && !scanner.started ? scanner.limit : undefined
   const feedback = peek && !scanner.started ? scanner.feedback : undefined
   const errorCode = peek && !scanner.started ? scanner.errorCode : undefined
+  // 只有「还没输出任何内容就失败」才把它当作可重试的流内错误；
+  // 一旦已经开始吐字（started），重试会重复内容，不能动。
+  const failed = peek && !scanner.started && scanner.ended && scanner.errorMessage !== undefined
+  const errorMessage = failed ? scanner.errorMessage : undefined
+  const errorType = failed ? scanner.errorType : undefined
+  const failedStatus = failed ? scanner.failedStatus : undefined
   if (feedback !== undefined) observed = JSON.stringify(feedback) // The caller records this before deciding whether to retry.
   else await remember()
   let index = 0
@@ -145,5 +162,5 @@ export async function inspectStreamTurnLimit(response, onLimit, { peek = true, s
   })
   const wrapped = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
   for (const name of ["url", "redirected", "type"]) Object.defineProperty(wrapped, name, { value: response[name] })
-  return { response: wrapped, limit, feedback, errorCode }
+  return { response: wrapped, limit, feedback, errorCode, errorMessage, errorType, failedStatus }
 }

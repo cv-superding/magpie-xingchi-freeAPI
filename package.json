@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-xingchi",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "magpie provider plugin: 星驰 (api.xingchiapi.com) OpenAI Responses 网关，支持浏览器登录、每日签到与 Claude 模型",
   "type": "module",
   "main": "./index.mjs",

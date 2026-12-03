@@ -103,6 +103,28 @@ const CLAUDE_GATE = /You are Claude Code|built on Anthropic's Claude Agent SDK/
 const CLAUDE_RETRY_LIMIT = 4
 // 网络层错误（ECONNRESET 等）的重试次数：并发高时代理容易掐连接。
 const NET_RETRY_LIMIT = 3
+// 流内临时故障（HTTP 200 开流、但流里报错）的重试次数。
+const STREAM_ERROR_RETRY_LIMIT = 2
+
+// 流内错误是否值得重试。上游的临时故障/账号池抖动会这样报：
+//   "Upstream access forbidden, please contact administrator"
+//   "Upstream service temporarily unavailable"
+//   "All available accounts exhausted"
+//   "no available channel" / "upstream_error" / 502/503
+// 这些换个账号或等一会儿再试通常能过。明确属于请求本身的问题
+// （参数错、内容过滤、上下文超限）不重试，重试也是白费。
+const STREAM_RETRYABLE =
+  /upstream access forbidden|upstream service temporarily|temporarily unavailable|all available accounts|no available (?:channel|account)|upstream_error|upstream error|rate limit|too many requests|try again later|overloaded/i
+const STREAM_FATAL =
+  /invalid[_ ]?(?:request|parameter|argument|model)|content[_ ]?filter|context[_ ]?length|maximum context|insufficient[_ ]?quota|invalid[_ ]?api[_ ]?key|authentication|permission denied|not supported/i
+
+function isRetryableStreamError(message, type, status) {
+  if (Number.isInteger(status) && (status === 502 || status === 503 || status === 504 || status === 429)) return true
+  const text = `${type ?? ""} ${message ?? ""}`
+  if (!text.trim()) return false
+  if (STREAM_FATAL.test(text)) return false
+  return STREAM_RETRYABLE.test(text)
+}
 
 // 默认并发上限：星驰按「账号」限流，面板明确写「并发限制 10」，实测超出会返回
 // 429 gateway_concurrency_limit「Concurrency limit exceeded for user」
@@ -2302,6 +2324,7 @@ export const XingchiPlugin = async (input, options) => {
             let toolChoiceRetried = false
             let claudeRetries = 0
             let netRetries = 0
+            let streamErrorRetries = 0
             // 并发闸：按最终使用的凭据（分组 key）排队，等一个槽位再发。
             // 在循环外获取一次，所有重试共用同一个槽位。
             const slotCredential = headers.get("authorization").replace(/^Bearer\s+/i, "")
@@ -2337,8 +2360,13 @@ export const XingchiPlugin = async (input, options) => {
               // 403 且分组已删除：账号/主分组那把 key 挂在了被删的分组上。
               // 换用该账号任意一把「分组仍存在」的 key 重试一次（仅一次）。
               const canHealGroup = fetched.status === 403 && replayable && !groupHealed
-              const inspected = scope || canFallbackUa || canHealGroup ? await inspectStreamTurnLimit(fetched,
-                (_limit, feedback) => rememberFeedback(feedback), { peek: (historyPacking && !turnRetried && canPack) || canFallbackUa || canHealGroup })
+              // 流式响应一律看一眼开头：上游常在 HTTP 200 开流后立刻吐
+              // response.failed（如 "Upstream access forbidden"），不看就
+              // 会把错误当正常结果透传给 agent，且无法重试。
+              const isStream = fetched.headers.get("content-type")?.includes("text/event-stream")
+              const wantPeek = (historyPacking && !turnRetried && canPack) || canFallbackUa || canHealGroup || isStream
+              const inspected = scope || isStream || canFallbackUa || canHealGroup ? await inspectStreamTurnLimit(fetched,
+                (_limit, feedback) => rememberFeedback(feedback), { peek: wantPeek })
                 : { response: fetched }
               const res = inspected.response
               let feedback = inspected.feedback
@@ -2357,6 +2385,17 @@ export const XingchiPlugin = async (input, options) => {
                 if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
                 const output = error?.response?.output ?? error?.output
                 outputStarted = Array.isArray(output) && output.length > 0
+              }
+              // 流内临时故障：HTTP 200 开了流，但流里立刻报 response.failed
+              // （如 "Upstream access forbidden"）。还没吐任何内容，重试安全。
+              // 换个 UA 无济于事，这里等一小会儿后原样重发（magpie 也会因此
+              // 把这个账号短暂退避，进而轮到另一个账号）。
+              if (replayable && streamErrorRetries < STREAM_ERROR_RETRY_LIMIT &&
+                  isRetryableStreamError(inspected.errorMessage, inspected.errorType, inspected.failedStatus)) {
+                streamErrorRetries++
+                if (res.body) await res.body.cancel().catch(() => {})
+                await new Promise((r) => setTimeout(r, 500 * streamErrorRetries))
+                continue
               }
               if (canHealGroup && groupDeleted && !outputStarted) {
                 const healed = await healGroupCredential(panelBase, input, auth, uaForAccount(auth, userAgent))
