@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { XingchiPlugin } from "../index.mjs"
+import { _internal, XingchiPlugin } from "../index.mjs"
 import { inspectStreamTurnLimit } from "../stream-limits.mjs"
 
 const encoder = new TextEncoder()
@@ -387,4 +387,19 @@ test("inspectStreamTurnLimit 暴露流内错误文本与类型", async () => {
   const inspected = await inspectStreamTurnLimit(response(created + forbidden))
   expect(inspected.errorCode).toBe("upstream_error")
   expect(inspected.errorMessage).toContain("Upstream access forbidden")
+})
+
+test("isRetryableStreamError 正确区分临时故障与请求错误", () => {
+  const { isRetryableStreamError } = _internal
+  // 临时故障：值得重试
+  expect(isRetryableStreamError("Upstream access forbidden, please contact administrator", "upstream_error")).toBe(true)
+  expect(isRetryableStreamError("Upstream service temporarily unavailable")).toBe(true)
+  expect(isRetryableStreamError("All available accounts exhausted")).toBe(true)
+  expect(isRetryableStreamError("", "", 502)).toBe(true)
+  expect(isRetryableStreamError("", "", 429)).toBe(true)
+  // 请求本身的问题：不重试
+  expect(isRetryableStreamError("content_filter: your request was blocked", "content_filter")).toBe(false)
+  expect(isRetryableStreamError("maximum context length exceeded", "invalid_request_error")).toBe(false)
+  expect(isRetryableStreamError("invalid api key", "authentication_error")).toBe(false)
+  expect(isRetryableStreamError("", "", 200)).toBe(false)
 })

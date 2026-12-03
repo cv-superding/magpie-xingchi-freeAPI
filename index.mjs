@@ -1729,6 +1729,7 @@ export const _internal = {
   accountVariant,
   variantOf,
   probeToolSupport,
+  isRetryableStreamError,
   mapWithLimit,
   classifyCheckin,
   stepLottery,
