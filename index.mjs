@@ -105,6 +105,11 @@ const CLAUDE_RETRY_LIMIT = 4
 const NET_RETRY_LIMIT = 3
 // 流内临时故障（HTTP 200 开流、但流里报错）的重试次数。
 const STREAM_ERROR_RETRY_LIMIT = 2
+// 流式响应预读窗口。上游的 "Upstream access forbidden" 等错误常在
+// 6~10 秒后才作为第一个事件出现（实测 ttft 6~8 秒），1 秒的窗口根本
+// 看不到它。给到 15 秒：足够覆盖这类延迟，又不会把正常慢模型拖太久
+// （正常流一旦吐出 response.output_item.added 就立刻返回，不等满）。
+const STREAM_PEEK_MS = 15 * 1000
 
 // 流内错误是否值得重试。上游的临时故障/账号池抖动会这样报：
 //   "Upstream access forbidden, please contact administrator"
@@ -2367,7 +2372,7 @@ export const XingchiPlugin = async (input, options) => {
               const isStream = fetched.headers.get("content-type")?.includes("text/event-stream")
               const wantPeek = (historyPacking && !turnRetried && canPack) || canFallbackUa || canHealGroup || isStream
               const inspected = scope || isStream || canFallbackUa || canHealGroup ? await inspectStreamTurnLimit(fetched,
-                (_limit, feedback) => rememberFeedback(feedback), { peek: wantPeek })
+                (_limit, feedback) => rememberFeedback(feedback), { peek: wantPeek, startupTimeoutMs: STREAM_PEEK_MS })
                 : { response: fetched }
               const res = inspected.response
               let feedback = inspected.feedback

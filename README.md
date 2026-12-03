@@ -334,11 +334,13 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (e
   保留其原有失败结果。错误中没有可用轮数时不猜测上限。
 - 流式请求只预读至首个输出事件，最多等待一秒、检查 64 KiB。开头的明确超限可以重试；
   流已经开始转发后，只更新下一次请求的观察值，保留当前的失败事件，不重放已输出的内容或工具调用。
-- **流内临时故障会重试**：上游有时先回 HTTP 200 开流、再在流里立刻吐 `response.failed`
+- **流内临时故障会重试**：上游有时先回 HTTP 200 开流、再在流里吐 `response.failed`
   （如 `Upstream access forbidden, please contact administrator`、`Upstream service
-  temporarily unavailable`、`All available accounts exhausted`）。插件在还没输出任何内容时
-  识别这类临时错误，退避后原样重发，最多 2 次。明确属于请求本身的错误（内容过滤、上下文超限、
-  参数非法、鉴权失败）不重试；一旦已经开始输出，也不再重试，避免重复内容。
+  temporarily unavailable`、`All available accounts exhausted`）。这类错误常在开流后
+  6~10 秒才作为首个事件出现，所以预读窗口放到 15 秒（正常流一旦吐出首个输出条目就立刻
+  返回，不会等满）。插件在还没输出任何内容时识别这类临时错误，退避后原样重发，最多 2 次。
+  明确属于请求本身的错误（内容过滤、上下文超限、参数非法、鉴权失败）不重试；一旦已经开始
+  输出，也不再重试，避免重复内容。
 
 **用户轮次和模型回复次数是两种限制。** 上游除了按 user 消息数计算的轮次，还会限制一次请求里
 模型已经回复的次数，例如“当前会话模型已回复 105 轮”。后者在一条用户任务内连续调用工具时也会

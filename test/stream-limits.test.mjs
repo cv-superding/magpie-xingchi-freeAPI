@@ -403,3 +403,22 @@ test("isRetryableStreamError 正确区分临时故障与请求错误", () => {
   expect(isRetryableStreamError("invalid api key", "authentication_error")).toBe(false)
   expect(isRetryableStreamError("", "", 200)).toBe(false)
 })
+
+test("错误在开流数秒后才到达，长窗口仍能捕获并重试", async () => {
+  // 真实上游的 Upstream access forbidden 常在 6~8 秒后才作为首个失败事件出现，
+  // 1 秒窗口看不到。这里用 300ms 模拟延迟，验证长窗口能等到。
+  let calls = 0
+  await withFetch(() => {
+    calls++
+    if (calls > 1) return response(created + added + completed)
+    const body = new ReadableStream({ start(c) {
+      c.enqueue(encoder.encode(created))
+      setTimeout(() => { c.enqueue(encoder.encode(forbidden)); c.close() }, 300)
+    } })
+    return response(body)
+  }, async () => {
+    const result = await send(await client(), 2)
+    expect(calls).toBe(2)
+    expect(await result.text()).toBe(created + added + completed)
+  })
+})
