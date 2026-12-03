@@ -1,6 +1,9 @@
 import { parseTurnFeedback } from "./turn-limits.mjs"
 
 const MAX_PREFIX_BYTES = 64 * 1024
+// 诊断用：保留流开头的一小段原文，出错时随调试信息一起落盘，
+// 便于定位上游到底用了什么事件形态。
+const SAMPLE_BYTES = 4096
 
 // 这些事件只是「准备开始」的空壳，不代表已经吐出任何内容：
 //   - response.created / response.in_progress：会话/进度标记
@@ -34,6 +37,35 @@ class StreamLimits {
   errorMessage
   errorType
   failedStatus
+  // 流开头的一小段原文（诊断用，最多 SAMPLE_BYTES）。
+  rawSample = ""
+  sampleDecoder = new TextDecoder()
+
+  // 从一个已解析的事件里挑出错误对象。上游的失败形态并不统一：
+  //   - 标准 Responses：{ type: "response.failed", response: { error } }
+  //   - 部分网关：{ type: "error", error } / { type: "response.error", error }
+  //   - 少数情况：事件没有 type，只带 { error: {...} } 或顶层 { message, code }
+  // 只要挑到「有 message/code/type 的对象」就算错误，不依赖事件 type。
+  static extractError(payload) {
+    if (!payload || typeof payload !== "object") return undefined
+    const usable = error => {
+      if (!error || typeof error !== "object") return false
+      const hasMessage = typeof error.message === "string" && error.message.trim()
+      const hasCode = typeof error.code === "string" && error.code.trim()
+      const hasType = typeof error.type === "string" && error.type.trim()
+      return Boolean(hasMessage || hasCode || hasType)
+    }
+    for (const error of [payload.response?.error, payload.error]) {
+      if (usable(error)) return error
+    }
+    // error 是字符串的形态：{ type: "error", error: "Upstream access forbidden" }
+    if (typeof payload.error === "string" && payload.error.trim()) return { message: payload.error }
+    // 事件本身就是一个错误对象（无 type，或 type 明确是 error 系）。
+    const type = typeof payload.type === "string" ? payload.type : ""
+    const errorish = !type || /error|fail|forbidden|denied|reject/i.test(type)
+    if (errorish && usable(payload)) return payload
+    return undefined
+  }
 
   // 一个 output 条目是否「带真实内容」。空壳 message（content: []）返回 false；
   // function_call、带 text 的 message、带 arguments 的调用都返回 true。
@@ -48,6 +80,9 @@ class StreamLimits {
 
   push(chunk, final = false) {
     this.text += this.decoder.decode(chunk, { stream: !final })
+    if (this.rawSample.length < SAMPLE_BYTES && chunk) {
+      this.rawSample = (this.rawSample + this.sampleDecoder.decode(chunk, { stream: true })).slice(0, SAMPLE_BYTES)
+    }
     if (final) this.text += "\n\n"
     let boundary
     while ((boundary = this.text.match(/\r?\n\r?\n/))) {
@@ -60,11 +95,17 @@ class StreamLimits {
       let payload
       try { payload = JSON.parse(data) } catch { continue }
       const type = payload?.type ?? event
-      if (type === "response.failed" || type === "error") {
-        const error = payload?.response?.error ?? payload?.error ?? payload
-        if (typeof error?.code === "string") this.errorCode = error.code
-        if (typeof error?.message === "string") this.errorMessage = error.message
-        if (typeof error?.type === "string") this.errorType = error.type
+      // 不依赖事件 type：只要这一块里能挑出错误对象，就当失败处理。
+      // 上游的错误形态不统一（response.failed / error / response.error /
+      // 无 type 的裸错误对象），死认 type 会漏掉真正的失败，导致无法重试。
+      // 同时保留旧语义：明确是失败事件时，即便挑不出错误对象也算结束。
+      const explicitFailure = type === "response.failed" || type === "error"
+      const streamError = StreamLimits.extractError(payload)
+      if (explicitFailure || streamError !== undefined) {
+        const error = streamError ?? {}
+        if (typeof error.code === "string") this.errorCode = error.code
+        if (typeof error.message === "string") this.errorMessage = error.message
+        if (typeof error.type === "string") this.errorType = error.type
         // 有的上游把 HTTP 状态塞进 response.status_code 或顶层 status_code。
         const status = payload?.response?.status_code ?? payload?.status_code ?? payload?.response?.status
         if (Number.isInteger(status)) this.failedStatus = status
@@ -155,6 +196,8 @@ export async function inspectStreamTurnLimit(response, onLimit, { peek = true, s
   const errorMessage = failed ? scanner.errorMessage : undefined
   const errorType = failed ? scanner.errorType : undefined
   const failedStatus = failed ? scanner.failedStatus : undefined
+  // 诊断样本只在「预读阶段就结束/出错」时有用，正常流不占内存。
+  const rawSample = scanner.ended ? scanner.rawSample : undefined
   if (feedback !== undefined) observed = JSON.stringify(feedback) // The caller records this before deciding whether to retry.
   else await remember()
   let index = 0
@@ -199,5 +242,5 @@ export async function inspectStreamTurnLimit(response, onLimit, { peek = true, s
   })
   const wrapped = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
   for (const name of ["url", "redirected", "type"]) Object.defineProperty(wrapped, name, { value: response[name] })
-  return { response: wrapped, limit, feedback, errorCode, errorMessage, errorType, failedStatus }
+  return { response: wrapped, limit, feedback, errorCode, errorMessage, errorType, failedStatus, rawSample }
 }

@@ -657,6 +657,23 @@ function groupsFilePath() {
   return joinPath(magpieDir, GROUPS_FILE)
 }
 
+// 流错误诊断：设置 MAGPIE_XINGCHI_DEBUG_STREAM=1 后，凡是上游返回异常形态
+// （流内报错、JSON 报错、HTTP>=400）就把「响应长什么样」追加进
+// <配置目录>/xingchi-stream-debug.log。默认关闭，零开销。
+// 只记形态（状态码、content-type、错误文本、流开头样本），不记请求内容或密钥。
+const STREAM_DEBUG_FILE = "xingchi-stream-debug.log"
+
+function streamDebugEnabled() {
+  return /^(1|true|yes|on)$/i.test(String(process.env.MAGPIE_XINGCHI_DEBUG_STREAM ?? "").trim())
+}
+
+async function dumpStreamDebug(entry) {
+  if (!magpieDir) return
+  try {
+    await writeFile(joinPath(magpieDir, STREAM_DEBUG_FILE), JSON.stringify(entry) + "\n", { flag: "a" })
+  } catch {}
+}
+
 // 旧版本把缓存写在插件目录里：读它，是为了迁移过来而不是从头再列一遍。
 function legacyGroupsFilePath() {
   try {
@@ -2472,6 +2489,25 @@ export const XingchiPlugin = async (input, options) => {
                 if (typeof e?.type === "string") jsonErrorType = e.type
                 if (typeof e?.code === "string" && !jsonErrorMessage) jsonErrorMessage = e.code
                 if (Number.isInteger(error?.status_code)) jsonErrorStatus = error.status_code
+              }
+              // 诊断：遇到任何可能相关的异常响应时，把形态写进调试文件，便于定位。
+              // 只在 DEBUG 打开时写，避免日常开销。
+              if (streamDebugEnabled() && (inspected.errorMessage || jsonErrorMessage ||
+                  (fetched.status >= 400))) {
+                await dumpStreamDebug({
+                  at: new Date().toISOString(),
+                  status: fetched.status,
+                  contentType: fetched.headers.get("content-type"),
+                  isStream,
+                  outputStarted,
+                  inspectedError: inspected.errorMessage,
+                  inspectedType: inspected.errorType,
+                  inspectedStatus: inspected.failedStatus,
+                  jsonError: jsonErrorMessage,
+                  jsonType: jsonErrorType,
+                  jsonStatus: jsonErrorStatus,
+                  sample: inspected.rawSample,
+                })
               }
               // 流内临时故障：HTTP 200 开了流，但流里立刻报 response.failed
               // （如 "Upstream access forbidden"）。还没吐任何内容，重试安全。

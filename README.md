@@ -663,6 +663,28 @@ xhigh / max（magpie 还会自己加一个 ultra，它发出去时按 max 处理
 流式响应会一直占用槽位到流结束，避免长连接把名额提前让出。网络错误（ECONNRESET 等）
 和 Claude 上游 502 会自动重试（带退避，最多 3～4 次）。
 
+### 流内临时故障自动重试
+
+星驰有时会先回 **HTTP 200 并开流**，然后在流里报「Upstream access forbidden」
+「Upstream service temporarily unavailable」「All available accounts exhausted」
+这类临时故障——换个账号或等一会儿就能过。插件会在**还没吐出任何内容**时预读流开头
+（最多 15 秒），识别到这类错误就退避重发，最多 2 次；一旦已经开始输出就不再重试，
+避免重复内容。
+
+识别不依赖事件类型：`response.failed`、`error`、`response.error`、无 `type` 的裸错误对象、
+`error` 为字符串等形态都能捕获。参数错误、内容过滤、上下文超限、配额不足、429 限流
+属于请求本身的问题，**不重试**。
+
+需要排查上游到底返回了什么形态时，打开诊断日志：
+
+```sh
+MAGPIE_XINGCHI_DEBUG_STREAM=1 magpie
+```
+
+异常响应（流内报错、JSON 报错、HTTP ≥ 400）会追加进配置目录下的
+`xingchi-stream-debug.log`，含状态码、content-type、错误文本和流开头 4KB 原文样本，
+不记请求内容或密钥。日常关闭，零开销。
+
 ### 代理节点挂掉时，控制台请求自动直连
 
 magpie 把每个供应商的代理配置注入到插件的 `fetch` 上。如果你的 Clash 节点挂了、

@@ -485,3 +485,42 @@ test("HTTP 200 + JSON 的 forbidden 错误也会重试", async () => {
   })
 })
 
+// ---- 非标准错误形态：不能只认 type === "response.failed" / "error" ----------
+
+test.each([
+  ["response.error 事件", 'event: response.error\ndata: {"type":"response.error","error":{"message":"Upstream access forbidden, please contact administrator"}}\n\n'],
+  ["无 type 的裸错误对象", 'data: {"error":{"message":"Upstream access forbidden, please contact administrator"}}\n\n'],
+  ["error 为字符串", 'event: error\ndata: {"type":"error","error":"Upstream access forbidden, please contact administrator"}\n\n'],
+  ["事件类型为 failure", 'event: failure\ndata: {"type":"failure","message":"Upstream access forbidden, please contact administrator"}\n\n'],
+  ["无 event 行、仅 data", 'data: {"type":"response.failed","response":{"error":{"message":"Upstream access forbidden, please contact administrator"}}}\n\n'],
+])("非标准错误形态（%s）仍能被识别为可重试的流内错误", async (_label, frame) => {
+  const inspected = await inspectStreamTurnLimit(response(created + frame))
+  expect(inspected.errorMessage).toContain("Upstream access forbidden")
+  expect(_internal.isRetryableStreamError(inspected.errorMessage, inspected.errorType, inspected.failedStatus)).toBe(true)
+})
+
+test("非标准错误形态在真实请求里触发重试并成功", async () => {
+  const bare = 'data: {"error":{"message":"Upstream access forbidden, please contact administrator"}}\n\n'
+  let calls = 0
+  await withFetch(() => {
+    calls++
+    return response(calls === 1 ? created + bare : created + added + completed)
+  }, async () => {
+    const result = await send(await client(), 2)
+    expect(calls).toBe(2)
+    expect(await result.text()).toBe(created + added + completed)
+  })
+})
+
+test("正常完成事件不会被误判为错误", async () => {
+  const inspected = await inspectStreamTurnLimit(response(created + added + completed))
+  expect(inspected.errorMessage).toBeUndefined()
+  expect(inspected.errorCode).toBeUndefined()
+})
+
+test("失败事件缺少错误对象时仍标记结束（保持旧语义）", async () => {
+  const empty = event("response.failed", { response: { status: "failed" } })
+  const inspected = await inspectStreamTurnLimit(response(created + empty))
+  expect(inspected.errorMessage).toBeUndefined()
+})
+
