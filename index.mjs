@@ -118,13 +118,16 @@ const STREAM_PEEK_MS = 15 * 1000
 //   "no available channel" / "upstream_error" / 502/503
 // 这些换个账号或等一会儿再试通常能过。明确属于请求本身的问题
 // （参数错、内容过滤、上下文超限）不重试，重试也是白费。
+// 注意：限流（429 rate limit）不在这里——那是网关按账号限流，重试反而加剧，
+// 交给 magpie 自己的退避机制处理。
 const STREAM_RETRYABLE =
-  /upstream access forbidden|upstream service temporarily|temporarily unavailable|all available accounts|no available (?:channel|account)|upstream_error|upstream error|rate limit|too many requests|try again later|overloaded/i
+  /upstream access forbidden|upstream service temporarily|temporarily unavailable|all available accounts|no available (?:channel|account)|upstream_error|upstream error|overloaded/i
 const STREAM_FATAL =
-  /invalid[_ ]?(?:request|parameter|argument|model)|content[_ ]?filter|context[_ ]?length|maximum context|insufficient[_ ]?quota|invalid[_ ]?api[_ ]?key|authentication|permission denied|not supported/i
+  /session[_ ]?turn[_ ]?limit|turn[_ ]?limit[_ ]?exceeded|invalid[_ ]?(?:request|parameter|argument|model)|content[_ ]?filter|context[_ ]?length|maximum context|insufficient[_ ]?quota|invalid[_ ]?api[_ ]?key|authentication|permission denied|not supported/i
 
 function isRetryableStreamError(message, type, status) {
-  if (Number.isInteger(status) && (status === 502 || status === 503 || status === 504 || status === 429)) return true
+  // 429 是网关按账号限流，重试只会加剧拥塞——交给 magpie 的退避机制。
+  if (Number.isInteger(status) && (status === 502 || status === 503 || status === 504)) return true
   const text = `${type ?? ""} ${message ?? ""}`
   if (!text.trim()) return false
   if (STREAM_FATAL.test(text)) return false
@@ -2447,7 +2450,10 @@ export const XingchiPlugin = async (input, options) => {
               let feedback = inspected.feedback
               let clientNotAllowed = inspected.errorCode === "client_not_allowed"
               let groupDeleted = false
-              let outputStarted = false
+              let outputStarted = false              // 非流式（或 HTTP 200 但 body 是 JSON）里也可能带 forbidden 等临时故障。
+              let jsonErrorMessage
+              let jsonErrorType
+              let jsonErrorStatus
               if (replayable && feedback === undefined &&
                   !res.headers.get("content-type")?.includes("text/event-stream") &&
                   (!res.ok || res.headers.get("content-type")?.includes("application/json"))) {
@@ -2460,13 +2466,20 @@ export const XingchiPlugin = async (input, options) => {
                 if (!res.ok || error?.status !== "completed") feedback = parseTurnFeedback(error)
                 const output = error?.response?.output ?? error?.output
                 outputStarted = Array.isArray(output) && output.length > 0
+                // 提取错误文本，供下面的临时故障重试判断。
+                const e = error?.error ?? error
+                if (typeof e?.message === "string") jsonErrorMessage = e.message
+                if (typeof e?.type === "string") jsonErrorType = e.type
+                if (typeof e?.code === "string" && !jsonErrorMessage) jsonErrorMessage = e.code
+                if (Number.isInteger(error?.status_code)) jsonErrorStatus = error.status_code
               }
               // 流内临时故障：HTTP 200 开了流，但流里立刻报 response.failed
               // （如 "Upstream access forbidden"）。还没吐任何内容，重试安全。
               // 换个 UA 无济于事，这里等一小会儿后原样重发（magpie 也会因此
               // 把这个账号短暂退避，进而轮到另一个账号）。
-              if (replayable && streamErrorRetries < STREAM_ERROR_RETRY_LIMIT &&
-                  isRetryableStreamError(inspected.errorMessage, inspected.errorType, inspected.failedStatus)) {
+              if (replayable && streamErrorRetries < STREAM_ERROR_RETRY_LIMIT && !outputStarted &&
+                  (isRetryableStreamError(inspected.errorMessage, inspected.errorType, inspected.failedStatus) ||
+                   isRetryableStreamError(jsonErrorMessage, jsonErrorType, jsonErrorStatus))) {
                 streamErrorRetries++
                 if (res.body) await res.body.cancel().catch(() => {})
                 await new Promise((r) => setTimeout(r, 500 * streamErrorRetries))

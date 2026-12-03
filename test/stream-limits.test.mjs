@@ -413,11 +413,16 @@ test("isRetryableStreamError 正确区分临时故障与请求错误", () => {
   expect(isRetryableStreamError("Upstream service temporarily unavailable")).toBe(true)
   expect(isRetryableStreamError("All available accounts exhausted")).toBe(true)
   expect(isRetryableStreamError("", "", 502)).toBe(true)
-  expect(isRetryableStreamError("", "", 429)).toBe(true)
+  expect(isRetryableStreamError("", "", 503)).toBe(true)
+  // 429 是账号限流，重试会加剧拥塞 → 不重试
+  expect(isRetryableStreamError("", "", 429)).toBe(false)
+  expect(isRetryableStreamError("rate limit exceeded", "rate_limit_exceeded")).toBe(false)
   // 请求本身的问题：不重试
   expect(isRetryableStreamError("content_filter: your request was blocked", "content_filter")).toBe(false)
   expect(isRetryableStreamError("maximum context length exceeded", "invalid_request_error")).toBe(false)
   expect(isRetryableStreamError("invalid api key", "authentication_error")).toBe(false)
+  // 轮次超限：即便 type 是 upstream_error 也不重试
+  expect(isRetryableStreamError("session_turn_limit_exceeded: 20 turns", "upstream_error")).toBe(false)
   expect(isRetryableStreamError("", "", 200)).toBe(false)
 })
 
@@ -460,3 +465,23 @@ test("function_call 的 output_item.added 算已输出，失败不再重试", as
   const inspected = await inspectStreamTurnLimit(response(created + callAdded + forbidden))
   expect(inspected.errorMessage).toBeUndefined()
 })
+
+test("HTTP 200 + JSON 的 forbidden 错误也会重试", async () => {
+  // 上游有时用 HTTP 200 + application/json 返回错误（不是 SSE）。
+  let calls = 0
+  await withFetch(() => {
+    calls++
+    if (calls === 1) {
+      return Response.json(
+        { error: { code: "upstream_error", message: "Upstream access forbidden, please contact administrator", type: "upstream_error" } },
+        { status: 200 },
+      )
+    }
+    return response(created + added + completed)
+  }, async () => {
+    const result = await send(await client(), 2)
+    expect(calls).toBe(2)
+    expect(await result.text()).toBe(created + added + completed)
+  })
+})
+
