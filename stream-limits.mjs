@@ -2,6 +2,24 @@ import { parseTurnFeedback } from "./turn-limits.mjs"
 
 const MAX_PREFIX_BYTES = 64 * 1024
 
+// 这些事件只是「准备开始」的空壳，不代表已经吐出任何内容：
+//   - response.created / response.in_progress：会话/进度标记
+//   - response.content_part.added：新建一个空内容块
+//   - response.reasoning_summary_part.added / reasoning_part.added：推理摘要空块
+//   - ping：心跳
+// 真正的输出是 output_text.delta / output_item.done（带内容）等。
+// 上游在 HTTP 200 开流后常常连着发这几个空壳，再发 response.failed；
+// 若把空壳当成「已输出」，后面的失败就无法重试了。
+// 注意 response.output_item.added 单独处理：空壳 message 不算，function_call 算。
+const PRELIMINARY_EVENTS = new Set([
+  "response.created",
+  "response.in_progress",
+  "response.content_part.added",
+  "response.reasoning_summary_part.added",
+  "response.reasoning_part.added",
+  "ping",
+])
+
 class StreamLimits {
   decoder = new TextDecoder()
   text = ""
@@ -16,6 +34,17 @@ class StreamLimits {
   errorMessage
   errorType
   failedStatus
+
+  // 一个 output 条目是否「带真实内容」。空壳 message（content: []）返回 false；
+  // function_call、带 text 的 message、带 arguments 的调用都返回 true。
+  outputItemHasContent(item) {
+    if (!item || typeof item !== "object") return false
+    if (typeof item.type === "string" && item.type.endsWith("_call")) return true
+    if (Array.isArray(item.content) && item.content.length) return true
+    if (typeof item.arguments === "string" && item.arguments) return true
+    if (typeof item.text === "string" && item.text) return true
+    return false
+  }
 
   push(chunk, final = false) {
     this.text += this.decoder.decode(chunk, { stream: !final })
@@ -47,10 +76,18 @@ class StreamLimits {
         this.ended = true
       } else if (type === "response.completed" || type === "response.incomplete") {
         this.ended = true
-      } else if (type && type !== "response.created" && type !== "response.in_progress" && type !== "ping") {
+      } else if (type === "response.output_item.added") {
+        // 空壳的 message 条目（content: []）不算输出；function_call / 带内容的
+        // 条目一旦出现，就是模型真的开始动作，不能再重试。
+        if (this.outputItemHasContent(payload?.item)) this.started = true
+      } else if (type && !PRELIMINARY_EVENTS.has(type)) {
+        // 其余非空壳事件（output_text.delta、output_item.done 等）都算真正输出。
         this.started = true
       }
-      if (payload?.response?.output?.length) this.started = true
+      // response.output 里只要出现真实内容条目才算输出（空的 [] 不算）。
+      if (Array.isArray(payload?.response?.output) && payload.response.output.some((it) => this.outputItemHasContent(it))) {
+        this.started = true
+      }
     }
     if (this.text.length > MAX_PREFIX_BYTES) this.text = ""
   }

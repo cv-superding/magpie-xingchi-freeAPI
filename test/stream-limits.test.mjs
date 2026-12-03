@@ -73,7 +73,8 @@ test.each([200, 400])("SSE HTTP %s 的模型回复计数可重试，同一用户
 })
 
 test("已经输出的模型超限流不重放，下一次请求使用模型预算", async () => {
-  const first = created + added + modelFailure(105)
+  // 用 delta 表示「已真正输出」，此时即便后面有失败也不重放。
+  const first = created + added + event("response.output_text.delta", { delta: "partial" }) + modelFailure(105)
   const sent = []
   await withFetch(body => {
     sent.push(body.input.filter(item => item.type === "function_call").length)
@@ -372,14 +373,30 @@ test("流内不可重试的错误（内容过滤）不重试，直接返回", as
 })
 
 test("已开始输出后即使流内失败也不重试（避免重复内容）", async () => {
+  // 用真实的输出事件（delta）表示「已经吐字」；空的 output_item.added 不算输出。
+  const delta = event("response.output_text.delta", { delta: "Hello" })
   let calls = 0
   await withFetch(() => {
     calls++
-    return response(created + added + forbidden)
+    return response(created + added + delta + forbidden)
   }, async () => {
     const result = await send(await client(), 2)
     expect(calls).toBe(1)
     expect(await result.text()).toContain("Upstream access forbidden")
+  })
+})
+
+test("空壳事件 output_item.added 后紧跟失败仍可重试", async () => {
+  // 上游把 created + added + failed 塞进同一个 chunk（flow=1），
+  // added 是空壳，不应阻止重试。
+  let calls = 0
+  await withFetch(() => {
+    calls++
+    return response(calls === 1 ? created + added + forbidden : created + added + completed)
+  }, async () => {
+    const result = await send(await client(), 2)
+    expect(calls).toBe(2)
+    expect(await result.text()).toBe(created + added + completed)
   })
 })
 
@@ -421,4 +438,25 @@ test("错误在开流数秒后才到达，长窗口仍能捕获并重试", async
     expect(calls).toBe(2)
     expect(await result.text()).toBe(created + added + completed)
   })
+})
+
+test("空壳 output_item.added(message, content:[]) 不阻止流内错误重试", () => {
+  // 真实故障：上游在 HTTP 200 开流后，把 created + output_item.added(message,
+  // content: []) + response.failed 塞进同一个 chunk（flow=1）。message 的 added
+  // 是空壳，不算「已输出」，否则紧随其后的 failed 会被当成「已输出后失败」丢弃。
+  const msgAdded = event("response.output_item.added", {
+    item: { type: "message", id: "m1", content: [] },
+  })
+  return (async () => {
+    const inspected = await inspectStreamTurnLimit(response(created + msgAdded + forbidden))
+    expect(inspected.errorMessage).toContain("Upstream access forbidden")
+  })()
+})
+
+test("function_call 的 output_item.added 算已输出，失败不再重试", async () => {
+  const callAdded = event("response.output_item.added", {
+    item: { type: "function_call", call_id: "c1", arguments: "" },
+  })
+  const inspected = await inspectStreamTurnLimit(response(created + callAdded + forbidden))
+  expect(inspected.errorMessage).toBeUndefined()
 })
