@@ -1206,6 +1206,15 @@ const PENDING_MIN_GAP_MS = 3 * 60 * 1000
 let lotteryGateCache = null
 let lotteryGateWriting = null
 
+// 签到节流：magpie 只在账号「开着」时才调 checkin 钩子，账号关掉后就不签到了。
+// 但额度轮询（usage 钩子）对关掉的账号仍会跑，所以这里在 usage 里补一次签到。
+// 按账号记「今天已经试过」，一天最多一次，避免每次轮询都打签到接口。
+// 时间戳落在配置目录，进程重启也记得。
+const CHECKIN_GATE_FILE = "xingchi-checkin-gate.json"
+let checkinGateCache = null
+let checkinGateCachePath = null
+let checkinGateWriting = null
+
 // 读一次面板抽奖状态，供用量卡片显示。不发动作。
 async function readLotteryWindow(panelBase, token, ua) {
   if (!token) return null
@@ -1382,6 +1391,49 @@ async function writeLotteryGate(data) {
     }
   })
   await lotteryGateWriting
+}
+
+// 签到节流的落盘读写，模式同 lottery gate：绑定路径，串行写盘。
+function checkinGatePath() {
+  if (!magpieDir) return null
+  return joinPath(magpieDir, CHECKIN_GATE_FILE)
+}
+
+function resetCheckinGateCache() {
+  checkinGateCache = null
+  checkinGateCachePath = null
+}
+
+async function readCheckinGate() {
+  const path = checkinGatePath()
+  if (checkinGateCache && checkinGateCachePath === path) return checkinGateCache
+  if (!path) {
+    checkinGateCachePath = path
+    return (checkinGateCache = {})
+  }
+  try {
+    const data = JSON.parse(await readFile(path, "utf8"))
+    checkinGateCache = data && typeof data === "object" ? data : {}
+  } catch {
+    checkinGateCache = {}
+  }
+  checkinGateCachePath = path
+  return checkinGateCache
+}
+
+async function writeCheckinGate(data) {
+  checkinGateCache = data
+  const path = checkinGatePath()
+  checkinGateCachePath = path
+  if (!path) return
+  checkinGateWriting = (checkinGateWriting ?? Promise.resolve()).then(async () => {
+    try {
+      await writeFile(path, JSON.stringify(data))
+    } catch {
+      // 写盘失败：下次再试，不影响本次结果
+    }
+  })
+  await checkinGateWriting
 }
 
 function uaToken(ua) {
@@ -1719,6 +1771,114 @@ async function browserAuthorize({ panelBase, userAgent }) {
   }
 }
 
+// 执行一次每日签到（面板 /user/checkin），返回 magpie checkin 钩子的结果对象。
+//
+// 从 checkin 钩子里抽出来，让 usage 钩子也能调用——magpie 只在账号「开着」
+// 时才调 checkin 钩子，关掉的账号靠 usage 轮询补签。会话过期时用 refresh_token
+// 续期并写回账号。
+async function performCheckin(input, auth, panelBase, ua) {
+  let token = String(panelTokenOf(auth) ?? "").trim()
+  if (!token) {
+    return {
+      outcome: "ineligible",
+      message:
+        "该账号没有网页会话令牌，无法自动签到。请用「Xingchi 浏览器登录」或「网页令牌」方式登录。",
+    }
+  }
+
+  let state
+  try {
+    state = await panelRequest(panelBase, "/user/checkin", { token, ua })
+  } catch (err) {
+    return { outcome: "failed", message: `无法访问面板：${String(err?.message ?? err)}` }
+  }
+
+  // 会话过期：拿 refresh_token 换一张新的，再试一次。
+  if (state.status === 401) {
+    const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua)
+    if (!renewed || renewed.dead) {
+      return {
+        outcome: "failed",
+        message: "网页会话已过期，请重新登录（magpie plugin login xingchi）",
+      }
+    }
+    token = renewed.accessToken
+    await persistPanelSession(input, auth, renewed)
+    try {
+      state = await panelRequest(panelBase, "/user/checkin", { token, ua })
+    } catch (err) {
+      return { outcome: "failed", message: `无法访问面板：${String(err?.message ?? err)}` }
+    }
+  }
+
+  if (!state.ok) {
+    return { outcome: "failed", message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}` }
+  }
+
+  const status = state.data ?? {}
+  // 下次可领的时间（北京时间 0 点），magpie 用它显示"何时再问"
+  const next = typeof status.next_claim_at === "string" ? status.next_claim_at : ""
+  if (status.enabled === false) {
+    return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
+  }
+  if (status.claimed_today === true) {
+    const total = typeof status.total_count === "number" ? status.total_count : undefined
+    return {
+      outcome: "done",
+      streak: total,
+      ...(next ? { until: next } : {}),
+      message: `今天已签到${total ? `，累计 ${total} 次` : ""}`,
+    }
+  }
+
+  // 领取
+  let claim
+  try {
+    claim = await panelRequest(panelBase, "/user/checkin", { method: "POST", token, ua })
+  } catch (err) {
+    return { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }
+  }
+
+  if (claim.ok) {
+    const amount = claim.data?.amount ?? status.amount
+    const total = claim.data?.status?.total_count ?? status.total_count
+    return {
+      outcome: "claimed",
+      credit: typeof amount === "number" ? amount : undefined,
+      streak: typeof total === "number" ? total : undefined,
+      ...(next ? { until: next } : {}),
+      message: `签到成功，获得 ${typeof amount === "number" ? amount : 0} 额度`,
+    }
+  }
+  if (claim.reason === "CHECKIN_ALREADY_CLAIMED") {
+    return { outcome: "done", ...(next ? { until: next } : {}), message: "今天已经签过到了" }
+  }
+  return { outcome: "failed", message: `签到失败：${claim.message ?? `HTTP ${claim.status}`}` }
+}
+
+// 今天（北京时间）是否已经试过签到。用 YYYY-MM-DD 比较，跨天自动重来。
+function beijingDay(now = Date.now()) {
+  // 北京时间 = UTC+8，无夏令时。
+  return new Date(now + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
+}
+
+// usage 钩子里补签到：账号被 magpie 关掉后 checkin 钩子不再被调，
+// 但 usage 仍会轮询。这里按账号、按天去重，一天最多试一次。
+// 只有账号带面板会话时才做（API key 账号没法签到）。
+// 返回签到结果对象；今天已试过或没有会话时返回 null。
+async function checkinFromUsage(input, auth, panelBase, ua) {
+  if (!String(panelTokenOf(auth) ?? "").trim()) return null
+  const key = accountKeyOf(auth) || emailOf(auth) || ""
+  if (!key) return null
+  const day = beijingDay()
+  const gate = await readCheckinGate()
+  if (gate[key] === day) return null
+  const result = await performCheckin(input, auth, panelBase, ua)
+  gate[key] = day
+  await writeCheckinGate({ ...gate })
+  return result
+}
+
 // 面板数据只用于账号卡片展示，不参与路由。
 async function readPanelUsageWindows(input, auth, panelBase, ua) {
   const token = String(panelTokenOf(auth) ?? "").trim()
@@ -1838,6 +1998,10 @@ export const _internal = {
   stripModelMark,
   listGroups,
   ensureGroupKeys,
+  performCheckin,
+  checkinFromUsage,
+  beijingDay,
+  resetCheckinGateCache,
   ALLOWED_UA_TOKENS,
   UA_PRESETS,
   DEFAULT_UA,
@@ -2134,6 +2298,21 @@ export const XingchiPlugin = async (input, options) => {
             })
           }
 
+          // 补签到：账号被 magpie 关掉后 checkin 钩子不再被调，但 usage 仍会轮询。
+          // 按账号、按天去重，一天最多试一次；失败不影响额度展示。
+          try {
+            const checked = await checkinFromUsage(input, auth, panelBase, ua)
+            if (checked?.outcome === "claimed") {
+              windows.push({
+                name: "每日签到",
+                display: checked.message ?? "签到成功",
+                aside: true,
+              })
+            }
+          } catch {
+            // 忽略
+          }
+
           windows.push(...await readPanelUsageWindows(input, auth, panelBase, ua))
 
           // 转盘抽奖：只在账号累计消费比上次多（有新额度被消耗、可能产生新机会）
@@ -2161,109 +2340,15 @@ export const XingchiPlugin = async (input, options) => {
       async checkin(getAuth) {
         const auth = await getAuth()
         if (!apiKeyOf(auth)) return { outcome: "failed", message: "账号未登录" }
-
         const ua = uaForAccount(auth, userAgent)
-
-        // 内层函数返回 { result, token }，token 是续期后的最新面板会话（可能为空）。
-        const runCheckin = async () => {
-          let token = String(panelTokenOf(auth) ?? "").trim()
-          if (!token) {
-            return {
-              result: {
-                outcome: "ineligible",
-                message:
-                  "该账号没有网页会话令牌，无法自动签到。请用「Xingchi 浏览器登录」或「网页令牌」方式登录。",
-              },
-              token: "",
-            }
-          }
-
-          let state
-          try {
-            state = await panelRequest(panelBase, "/user/checkin", { token, ua })
-          } catch (err) {
-            return { result: { outcome: "failed", message: `无法访问面板：${String(err?.message ?? err)}` }, token }
-          }
-
-          // 会话过期：拿 refresh_token 换一张新的，再试一次。
-          if (state.status === 401) {
-            const renewed = await refreshPanelSession(panelBase, refreshTokenOf(auth), ua)
-            if (!renewed || renewed.dead) {
-              return {
-                result: {
-                  outcome: "failed",
-                  message: "网页会话已过期，请重新登录（magpie plugin login xingchi）",
-                },
-                token: "",
-              }
-            }
-            token = renewed.accessToken
-            await persistPanelSession(input, auth, renewed)
-            try {
-              state = await panelRequest(panelBase, "/user/checkin", { token, ua })
-            } catch (err) {
-              return { result: { outcome: "failed", message: `无法访问面板：${String(err?.message ?? err)}` }, token }
-            }
-          }
-
-          if (!state.ok) {
-            return {
-              result: { outcome: "failed", message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}` },
-              token,
-            }
-          }
-
-          const status = state.data ?? {}
-          // 下次可领的时间（北京时间 0 点），magpie 用它显示"何时再问"
-          const next = typeof status.next_claim_at === "string" ? status.next_claim_at : ""
-          if (status.enabled === false) {
-            return { result: { outcome: "inactive", message: "站点当前没有开启每日签到活动" }, token }
-          }
-          if (status.claimed_today === true) {
-            const total = typeof status.total_count === "number" ? status.total_count : undefined
-            return {
-              result: {
-                outcome: "done",
-                streak: total,
-                ...(next ? { until: next } : {}),
-                message: `今天已签到${total ? `，累计 ${total} 次` : ""}`,
-              },
-              token,
-            }
-          }
-
-          // 领取
-          let claim
-          try {
-            claim = await panelRequest(panelBase, "/user/checkin", { method: "POST", token, ua })
-          } catch (err) {
-            return { result: { outcome: "failed", message: `签到失败：${String(err?.message ?? err)}` }, token }
-          }
-
-          if (claim.ok) {
-            const amount = claim.data?.amount ?? status.amount
-            const total = claim.data?.status?.total_count ?? status.total_count
-            return {
-              result: {
-                outcome: "claimed",
-                credit: typeof amount === "number" ? amount : undefined,
-                streak: typeof total === "number" ? total : undefined,
-                ...(next ? { until: next } : {}),
-                message: `签到成功，获得 ${typeof amount === "number" ? amount : 0} 额度`,
-              },
-              token,
-            }
-          }
-          if (claim.reason === "CHECKIN_ALREADY_CLAIMED") {
-            return {
-              result: { outcome: "done", ...(next ? { until: next } : {}), message: "今天已经签过到了" },
-              token,
-            }
-          }
-          return { result: { outcome: "failed", message: `签到失败：${claim.message ?? `HTTP ${claim.status}`}` }, token }
+        const result = await performCheckin(input, auth, panelBase, ua)
+        // 记下今天签过，usage 里的补签到就不用再试一次。
+        const key = accountKeyOf(auth) || emailOf(auth) || ""
+        if (key) {
+          const gate = await readCheckinGate()
+          gate[key] = beijingDay()
+          await writeCheckinGate({ ...gate })
         }
-
-        const { result } = await runCheckin()
         // 抽奖不在这里做：签到一天只跑一次，而机会是持续消耗产生的，
         // 放在这里会一次连抽 N 次（面板战绩一眼看出异常）。改由 usage 钩子
         // 每次只抽一次（见 stepLottery / lotteryGate）。

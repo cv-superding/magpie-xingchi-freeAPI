@@ -2262,3 +2262,103 @@ test("directFetchFor 只在传输层故障时给出直连，且 signal 已取消
   expect(directFetchFor(transportErr, undefined, null)).toBe(null)
   expect(isTransportError(transportErr)).toBe(true)
 })
+
+// ---- 关掉的账号也要自动签到：usage 钩子补签到 --------------------------
+
+test("关掉的账号：usage 轮询会补签到，当天只签一次", async () => {
+  const original = globalThis.fetch
+  try {
+    const dir = await mkdtemp(join(tmpdir(), "xc-checkin-"))
+    _internal.resetCheckinGateCache()
+    const paths = []
+    let claimed = false
+    globalThis.fetch = mockPanel(({ path, method }) => {
+      paths.push(`${method} ${path}`)
+      if (path.endsWith("/usage")) return Response.json({ balance: 20, remaining: 20, unit: "USD", usage: { today: {}, total: {} } })
+      if (path === "/user/checkin" && method === "GET") {
+        return Response.json({ code: 0, data: { enabled: true, amount: 300, claimed_today: claimed, total_count: 4 } })
+      }
+      if (path === "/user/checkin" && method === "POST") {
+        claimed = true
+        return Response.json({ code: 0, data: { amount: 300, status: { total_count: 5 } } })
+      }
+      if (path === "/user/profile") return Response.json({ code: 0, data: { dedicated_balance: 0 } })
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 0, available_blind_boxes: 0 } })
+      return Response.json({ code: 1 }, { status: 400 })
+    })
+
+    const plugin = await XingchiPlugin({ directory: dir, client: {} }, {})
+    const auth = { type: "oauth", access: "sk-a", panelToken: "jwt-a", accountId: "a@b.com" }
+    const usage = await plugin.auth.usage(async () => auth)
+    expect(paths).toContain("POST /user/checkin")
+    expect(usage.windows.find((w) => w.name === "每日签到" && w.display.includes("签到成功"))).toBeTruthy()
+
+    // 当天第二次轮询：gate 已记，不再打签到接口。
+    const before = paths.filter((p) => p.includes("/user/checkin")).length
+    await plugin.auth.usage(async () => auth)
+    const after = paths.filter((p) => p.includes("/user/checkin")).length
+    // 第二次最多读一次状态（readPanelUsageWindows 的 GET），不再 POST。
+    expect(paths.slice(before).some((p) => p === "POST /user/checkin")).toBe(false)
+    expect(after).toBeLessThanOrEqual(before + 1)
+  } finally {
+    globalThis.fetch = original
+    _internal.resetCheckinGateCache()
+  }
+})
+
+test("没有面板会话的账号（纯 API key）usage 不会尝试签到", async () => {
+  const original = globalThis.fetch
+  try {
+    const dir = await mkdtemp(join(tmpdir(), "xc-checkin-"))
+    _internal.resetCheckinGateCache()
+    const paths = []
+    globalThis.fetch = mockPanel(({ path }) => {
+      paths.push(path)
+      if (path.endsWith("/usage")) return Response.json({ balance: 20, remaining: 20, unit: "USD", usage: { today: {}, total: {} } })
+      return Response.json({ code: 1 }, { status: 400 })
+    })
+    const plugin = await XingchiPlugin({ directory: dir, client: {} }, {})
+    await plugin.auth.usage(async () => ({ type: "api", key: "sk-only" }))
+    expect(paths).not.toContain("/user/checkin")
+  } finally {
+    globalThis.fetch = original
+    _internal.resetCheckinGateCache()
+  }
+})
+
+test("checkin 钩子与 usage 补签到共享当天 gate，不会重复领取", async () => {
+  const original = globalThis.fetch
+  try {
+    const dir = await mkdtemp(join(tmpdir(), "xc-checkin-"))
+    _internal.resetCheckinGateCache()
+    let posts = 0
+    globalThis.fetch = mockPanel(({ path, method }) => {
+      if (path.endsWith("/usage")) return Response.json({ balance: 20, remaining: 20, unit: "USD", usage: { today: {}, total: {} } })
+      if (path === "/user/checkin" && method === "GET") return Response.json({ code: 0, data: { enabled: true, amount: 300, claimed_today: false, total_count: 4 } })
+      if (path === "/user/checkin" && method === "POST") { posts++; return Response.json({ code: 0, data: { amount: 300, status: { total_count: 5 } } }) }
+      if (path === "/user/profile") return Response.json({ code: 0, data: {} })
+      if (path === "/lottery") return Response.json({ code: 0, data: { enabled: true, available_tickets: 0, available_blind_boxes: 0 } })
+      return Response.json({ code: 1 }, { status: 400 })
+    })
+    const plugin = await XingchiPlugin({ directory: dir, client: {} }, {})
+    const auth = { type: "oauth", access: "sk-a", panelToken: "jwt-a", accountId: "a@b.com" }
+    // 先跑 checkin 钩子（模拟账号开着时 magpie 的每日签到）
+    const r = await plugin.auth.checkin(async () => auth)
+    expect(r.outcome).toBe("claimed")
+    expect(posts).toBe(1)
+    // 随后 usage 轮询：gate 已记，不该再 POST。
+    await plugin.auth.usage(async () => auth)
+    expect(posts).toBe(1)
+  } finally {
+    globalThis.fetch = original
+    _internal.resetCheckinGateCache()
+  }
+})
+
+test("beijingDay 按 UTC+8 跨天", () => {
+  const { beijingDay } = _internal
+  // 2026-12-04T15:59:59Z = 北京时间 12-04 23:59:59
+  expect(beijingDay(Date.parse("2026-12-04T15:59:59Z"))).toBe("2026-12-04")
+  // 2026-12-04T16:00:00Z = 北京时间 12-05 00:00:00
+  expect(beijingDay(Date.parse("2026-12-04T16:00:00Z"))).toBe("2026-12-05")
+})
