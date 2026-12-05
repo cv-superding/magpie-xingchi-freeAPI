@@ -32,6 +32,7 @@ import { openBrowserSession } from "./browser.mjs"
 import { countResponsesModelTurns, packResponsesHistory } from "./history.mjs"
 import { createTurnLimitCache, isTurnLimit, parseTurnFeedback, turnLimitScope } from "./turn-limits.mjs"
 import { inspectStreamTurnLimit } from "./stream-limits.mjs"
+import { DEFAULT_COMPACT_AT, compactInput, estimateInputTokens } from "./context-compact.mjs"
 
 const PROVIDER = "xingchi"
 const BASE_URL = "https://api.xingchiapi.com/v1"
@@ -1459,6 +1460,22 @@ function pickUserAgent(current, override) {
   return DEFAULT_UA
 }
 
+// 需要插件补「按大小压缩」的 agent（UA token，小写）。magpie 自己会压缩的
+// Codex / Claude Code 不在默认列表里，避免双重压缩。可用
+// options.contextCompactAgents 覆盖（逗号分隔或数组）。
+const DEFAULT_COMPACT_AGENTS = ["zcode"]
+function parseCompactAgents(option) {
+  const raw = option === undefined ? DEFAULT_COMPACT_AGENTS
+    : Array.isArray(option) ? option
+      : String(option).split(",")
+  const out = new Set()
+  for (const v of raw) {
+    const token = uaToken(String(v).trim()) ?? String(v).trim().toLowerCase()
+    if (token) out.add(token)
+  }
+  return out
+}
+
 function itemText(item) {
   const content = item?.content
   if (typeof content === "string") return content
@@ -2002,6 +2019,7 @@ export const _internal = {
   checkinFromUsage,
   beijingDay,
   resetCheckinGateCache,
+  parseCompactAgents,
   ALLOWED_UA_TOKENS,
   UA_PRESETS,
   DEFAULT_UA,
@@ -2017,6 +2035,18 @@ export const XingchiPlugin = async (input, options) => {
   // 不选则沿用上游 agent 自带的 UA（若网关放行）。
   const userAgent = resolveUserAgent(options?.userAgent)
   const historyPacking = options?.historyPacking !== false
+  // 上下文真摘要压缩：magpie 只对 Codex / Claude Code 自动压缩（agentCompacts +
+  // 路由组 compact），zcode、opencode 等不在其中。这些 agent 上下文涨到接近上限时，
+  // 上游（星驰）容易报 loop/超时。这里在插件侧按估算 token 做摘要压缩。
+  //
+  // options.contextCompact：false 关闭；数字=触发阈值（token）；true/缺省=默认阈值。
+  // 只对 contextCompactAgents 里的 agent 生效，避免和 magpie 已有的压缩叠加。
+  const compactOption = options?.contextCompact
+  const compactEnabled = compactOption !== false
+  const compactAt = Number.isFinite(Number(compactOption)) && Number(compactOption) > 0
+    ? Number(compactOption)
+    : DEFAULT_COMPACT_AT
+  const compactAgents = parseCompactAgents(options?.contextCompactAgents)
   // options.maxConcurrency：覆盖每个账号的并发上限（星驰面板写「并发限制 10」，默认 10）。
   const limit = Number(options?.maxConcurrency)
   activeLimit = Number.isSafeInteger(limit) && limit > 0 ? limit : DEFAULT_CONCURRENCY
@@ -2497,6 +2527,54 @@ export const XingchiPlugin = async (input, options) => {
             // 自己的 UA）；不支持的 agent 才兜底，且兜底按账号错开（不同账号不同）。
             // Claude 请求保留调用方真实客户端 UA（上游实测 Claude 只看系统提示身份）。
             if (!claudeRequest) headers.set("user-agent", uaForAccount(auth, userAgent, headers.get("user-agent")))
+
+            // 上下文真摘要压缩：只对 magpie 不管、又容易涨满上下文的 agent（默认 zcode）
+            // 生效。超过阈值时把较早历史发给同一模型摘要，用摘要替换旧内容。失败一律
+            // 回退原请求，绝不影响正常发送。
+            if (compactEnabled && replayable && serialized && !claudeRequest) {
+              const agentToken = uaToken(headers.get("user-agent"))
+              if (agentToken && compactAgents.has(agentToken)) {
+                try {
+                  const parsed = JSON.parse(serialized)
+                  if (Array.isArray(parsed?.input) && estimateInputTokens(parsed.input) > compactAt) {
+                    const compacted = await compactInput(parsed.input, {
+                      at: compactAt,
+                      signal: init?.signal,
+                      // 摘要请求：同一个 baseUrl / key / UA / 模型，不带工具。
+                      request: async ({ instructions, input: sInput, tools, max_output_tokens, signal }) => {
+                        const summaryBody = {
+                          model: parsed.model,
+                          instructions,
+                          input: sInput,
+                          tools,
+                          max_output_tokens,
+                          store: false,
+                          // gpt 上游：reasoning 只给摘要，够用且省。
+                          reasoning: { effort: "low", summary: "auto" },
+                        }
+                        return fetch(`${baseUrl}/responses`, {
+                          method: "POST",
+                          headers: {
+                            authorization: headers.get("authorization"),
+                            "content-type": "application/json",
+                            "user-agent": headers.get("user-agent"),
+                          },
+                          body: JSON.stringify(summaryBody),
+                          signal,
+                        })
+                      },
+                    })
+                    if (compacted) {
+                      parsed.input = compacted.input
+                      serialized = JSON.stringify(parsed)
+                      body = encode(serialized)
+                    }
+                  }
+                } catch {
+                  // 压缩失败：保持原请求
+                }
+              }
+            }
 
             let uaRetried = false
             let groupHealed = false
