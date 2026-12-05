@@ -343,6 +343,23 @@ test("流内 Upstream access forbidden（HTTP 200）会重试，第二次成功"
   })
 })
 
+test("流内 loop detected 绝不重发（上游判的请求回环，重发只会更糟）", async () => {
+  let calls = 0
+  const loopEvent = event("response.failed", {
+    response: { status: "failed", error: { type: "upstream_error", message: "loop detected: request looped back from upstream xc2.38-147-104-243.sslip.io (HTTP 400, request_loop_detected)" } },
+  })
+  await withFetch(() => {
+    calls++
+    return response(created + loopEvent)
+  }, async () => {
+    const result = await send(await client(), 2)
+    // 只发一次，不重试
+    expect(calls).toBe(1)
+    expect(result.status).toBe(200)
+    expect(await result.text()).toContain("loop detected")
+  })
+})
+
 test("流内临时故障重试有上限，连续失败后不再重试并原样返回", async () => {
   let calls = 0
   await withFetch(() => {
@@ -423,6 +440,10 @@ test("isRetryableStreamError 正确区分临时故障与请求错误", () => {
   expect(isRetryableStreamError("invalid api key", "authentication_error")).toBe(false)
   // 轮次超限：即便 type 是 upstream_error 也不重试
   expect(isRetryableStreamError("session_turn_limit_exceeded: 20 turns", "upstream_error")).toBe(false)
+  // loop / 请求回环：上游 LB 判的，重发只会更糟 → 绝不重试（哪怕 type 是 upstream_error）
+  expect(isRetryableStreamError("loop detected: request looped back from upstream xc2.38-147-104-243.sslip.io", "upstream_error")).toBe(false)
+  expect(isRetryableStreamError("request_loop_detected", "upstream_error")).toBe(false)
+  expect(isRetryableStreamError("loop detected: request looped back from upstream", "")).toBe(false)
   expect(isRetryableStreamError("", "", 200)).toBe(false)
 })
 

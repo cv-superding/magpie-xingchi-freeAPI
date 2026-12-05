@@ -105,12 +105,13 @@ const CLAUDE_RETRY_LIMIT = 4
 // 网络层错误（ECONNRESET 等）的重试次数：并发高时代理容易掐连接。
 const NET_RETRY_LIMIT = 3
 // 流内临时故障（HTTP 200 开流、但流里报错）的重试次数。
+// 只重试真正的临时故障（forbidden / 账号池抖动 / 502-504）；loop 类错误在
+// STREAM_FATAL 里，绝不会被重发——重发只会让上游更确信是请求回环。
 const STREAM_ERROR_RETRY_LIMIT = 2
-// 流式响应预读窗口。上游的 "Upstream access forbidden" 等错误常在
-// 6~10 秒后才作为第一个事件出现（实测 ttft 6~8 秒），1 秒的窗口根本
-// 看不到它。给到 15 秒：足够覆盖这类延迟，又不会把正常慢模型拖太久
-// （正常流一旦吐出 response.output_item.added 就立刻返回，不等满）。
-const STREAM_PEEK_MS = 15 * 1000
+// 流式响应预读窗口。恢复官方默认的 1 秒：更长的窗口（曾试过 15 秒）
+// 会让长思考模型的开流请求在连接上停留过久，可能触发上游 LB 的 loop 检测，
+// 也把首字延迟拖长。1 秒足以覆盖「开流后立刻报错」的常见情况。
+const STREAM_PEEK_MS = 1000
 
 // 流内错误是否值得重试。上游的临时故障/账号池抖动会这样报：
 //   "Upstream access forbidden, please contact administrator"
@@ -124,7 +125,7 @@ const STREAM_PEEK_MS = 15 * 1000
 const STREAM_RETRYABLE =
   /upstream access forbidden|upstream service temporarily|temporarily unavailable|all available accounts|no available (?:channel|account)|upstream_error|upstream error|overloaded/i
 const STREAM_FATAL =
-  /session[_ ]?turn[_ ]?limit|turn[_ ]?limit[_ ]?exceeded|invalid[_ ]?(?:request|parameter|argument|model)|content[_ ]?filter|context[_ ]?length|maximum context|insufficient[_ ]?quota|invalid[_ ]?api[_ ]?key|authentication|permission denied|not supported/i
+  /session[_ ]?turn[_ ]?limit|turn[_ ]?limit[_ ]?exceeded|loop[_ ]?detected|request[_ ]?loop|looped back|invalid[_ ]?(?:request|parameter|argument|model)|content[_ ]?filter|context[_ ]?length|maximum context|insufficient[_ ]?quota|invalid[_ ]?api[_ ]?key|authentication|permission denied|not supported/i
 
 function isRetryableStreamError(message, type, status) {
   // 429 是网关按账号限流，重试只会加剧拥塞——交给 magpie 的退避机制。
@@ -2039,10 +2040,12 @@ export const XingchiPlugin = async (input, options) => {
   // 路由组 compact），zcode、opencode 等不在其中。这些 agent 上下文涨到接近上限时，
   // 上游（星驰）容易报 loop/超时。这里在插件侧按估算 token 做摘要压缩。
   //
-  // options.contextCompact：false 关闭；数字=触发阈值（token）；true/缺省=默认阈值。
+  // options.contextCompact：缺省/false 关闭（默认不打扰上游，避免额外摘要请求
+  // 与主请求并发打到同一上游、被 GCP LB 判成 request_loop_detected）；
+  // 数字=开启并设阈值（token）；true=开启用默认阈值。
   // 只对 contextCompactAgents 里的 agent 生效，避免和 magpie 已有的压缩叠加。
   const compactOption = options?.contextCompact
-  const compactEnabled = compactOption !== false
+  const compactEnabled = compactOption === true || (Number.isFinite(Number(compactOption)) && Number(compactOption) > 0)
   const compactAt = Number.isFinite(Number(compactOption)) && Number(compactOption) > 0
     ? Number(compactOption)
     : DEFAULT_COMPACT_AT
@@ -2618,12 +2621,12 @@ export const XingchiPlugin = async (input, options) => {
               // 403 且分组已删除：账号/主分组那把 key 挂在了被删的分组上。
               // 换用该账号任意一把「分组仍存在」的 key 重试一次（仅一次）。
               const canHealGroup = fetched.status === 403 && replayable && !groupHealed
-              // 流式响应一律看一眼开头：上游常在 HTTP 200 开流后立刻吐
-              // response.failed（如 "Upstream access forbidden"），不看就
-              // 会把错误当正常结果透传给 agent，且无法重试。
+              // 只在需要探测轮次上限、或 403 UA 回退 / 分组自愈时才预读流开头。
+              // 不对所有流式请求预读：长思考模型（如 zcode effort=max）开流后很久
+              // 才吐第一个 token，全程预读会把首字拖到预读窗口上限，明显变慢。
               const isStream = fetched.headers.get("content-type")?.includes("text/event-stream")
-              const wantPeek = (historyPacking && !turnRetried && canPack) || canFallbackUa || canHealGroup || isStream
-              const inspected = scope || isStream || canFallbackUa || canHealGroup ? await inspectStreamTurnLimit(fetched,
+              const wantPeek = (historyPacking && !turnRetried && canPack) || canFallbackUa || canHealGroup
+              const inspected = scope || canFallbackUa || canHealGroup ? await inspectStreamTurnLimit(fetched,
                 (_limit, feedback) => rememberFeedback(feedback), { peek: wantPeek, startupTimeoutMs: STREAM_PEEK_MS })
                 : { response: fetched }
               const res = inspected.response
